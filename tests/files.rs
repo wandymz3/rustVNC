@@ -387,6 +387,23 @@ fn exercise(name: &str, server: fn(PathBuf, TcpListener)) {
     assert!(s.is_connected());
     if name == "tight" {
         assert_eq!(names(&s, "/C:"), ["nota (2).txt", "ñ.txt"]);
+        // Dos usuarios: «ana» tiene la sesión en marcha, aunque la carpeta de
+        // «principal» sea la más reciente.
+        let put = |f: &str| {
+            std::thread::sleep(Duration::from_millis(20));
+            let f = remote.join("Users").join(f);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "").unwrap();
+        };
+        put("principal/Desktop/a.lnk");
+        put("principal/AppData/Local/Temp/a");
+        put("ana/Desktop/viejo.lnk");
+        put("ana/OneDrive/Escritorio/nuevo.lnk");
+        put("ana/AppData/Local/Temp/a");
+        put("principal/otro");
+        s.files.open(None);
+        let path = wait("escritorio", || Some(s.files.status()).filter(|s| !s.loading)).path;
+        assert_eq!(path, "/C:/Users/ana/OneDrive/Escritorio");
     }
     drop(s);
     h.join().unwrap();

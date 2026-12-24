@@ -19,9 +19,13 @@ línea de comandos: `rustvnc.exe 192.168.1.50` o `rustvnc.exe equipo:5901`.
   carpeta abre sus archivos: subir, bajar, crear carpetas, renombrar y eliminar.
   También se pueden arrastrar archivos a la ventana.
 - **Copiar y pegar archivos:** copia en tu equipo y pulsa Ctrl+V en la ventana
-  remota: van a la carpeta abierta en el panel o, si está cerrado, al escritorio
-  remoto. Al revés, usa «Copiar» en el panel y pega en tu equipo. El protocolo
+  remota: van a la carpeta del Explorador que esté delante allí. Para saber cuál
+  es, el visor copia la ruta de su barra de direcciones (Alt+D). Al revés, usa «Copiar» en el panel y pega en tu equipo. El protocolo
   VNC no avisa de los archivos copiados con Ctrl+C en el Explorador remoto.
+- **Bloquear la entrada remota:** el candado desactiva el teclado y el ratón de
+  quien esté ante el equipo. Solo UltraVNC lo permite desde el visor; en TightVNC
+  se activa en la configuración del servidor («No local input during client
+  sessions»).
 - **Pantalla completa:** Ctrl+Alt+Mayús+F. La barra aparece al llevar el ratón
   al centro del borde superior.
 - Las contraseñas se cifran con DPAPI para tu usuario de Windows, en

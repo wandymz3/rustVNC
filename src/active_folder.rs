@@ -32,6 +32,11 @@ impl Probe {
         for sym in [sym::CTRL_L, sym::CTRL_R] {
             s.send(Out::Key { down: false, sym });
         }
+        if s.caps().ultra.is_some() {
+            // UltraVNC no reenvía un texto igual al último: se cambia antes,
+            // o pegar dos veces en la misma carpeta fallaría.
+            s.cut_text(" ".into());
+        }
         chord(s, &[sym::ALT_L, 'd' as u32]);
         Self { start: Instant::now(), copied: false }
     }

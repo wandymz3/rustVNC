@@ -126,8 +126,10 @@ fn exercise(port: u16, tight: bool) {
 
     // Carpeta abierta en el Explorador del equipo remoto.
     let ask = |what: &str, open: &str| {
-        std::process::Command::new("explorer.exe").arg(open).spawn().unwrap();
-        std::thread::sleep(Duration::from_secs(5));
+        if !open.is_empty() {
+            std::process::Command::new("explorer.exe").arg(open).spawn().unwrap();
+            std::thread::sleep(Duration::from_secs(4));
+        }
         s.take_clipboard();
         let mut p = Probe::start(&s);
         let t = Instant::now();
@@ -141,6 +143,13 @@ fn exercise(port: u16, tight: bool) {
             std::thread::sleep(TICK);
         };
         println!("explorador {what}: {r:?} en {:?}; {texts:?}", t.elapsed());
+        // Se cierra, para que la siguiente ventana salga delante.
+        if !open.is_empty() {
+            for (down, sym) in [(true, 0xffe9), (true, 0xffc1), (false, 0xffc1), (false, 0xffe9)] {
+                s.send(Out::Key { down, sym });
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
         r
     };
     let open = long.trim_start_matches(r"\\?\");
@@ -150,6 +159,7 @@ fn exercise(port: u16, tight: bool) {
     ask("escritorio", "shell:Desktop");
     ask("descargas", "shell:Downloads");
     ask("equipo", "shell:MyComputerFolder");
+    ask("nada abierto", "");
     assert!(got.iter().all(|g| g.as_ref().map(|g| g.to_lowercase()) == want), "{got:?} {want:?}");
 
     if !tight {

@@ -33,6 +33,7 @@ pub mod ico {
     pub const ZOOM_IN: &str = "\u{e310}";
     pub const ZOOM_OUT: &str = "\u{e30e}";
     pub const KEYBOARD: &str = "\u{e2d8}";
+    pub const LOCK: &str = "\u{e2fe}";
     pub const GEAR: &str = "\u{e272}";
     pub const CLOSE: &str = "\u{e4f6}";
     pub const MORE: &str = "\u{e1fe}";

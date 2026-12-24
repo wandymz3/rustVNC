@@ -2,6 +2,7 @@
 use super::files::{Ask, Panel};
 use super::theme::*;
 use super::view::{Screens, Source, scale, step};
+use crate::active_folder::{self, Probe};
 use crate::files::Event;
 use crate::input::sym;
 use crate::rfb::Rect as Area;
@@ -44,6 +45,16 @@ pub struct Tab {
     panel_focus: bool,
     files_for: Option<Instant>,
     pub toasts: Toasts,
+    /// Pegado en curso: se está averiguando la carpeta activa.
+    probe: Option<(Probe, Vec<PathBuf>)>,
+    /// Hasta cuándo descartar textos remotos que son ecos de la averiguación.
+    hush: Option<Instant>,
+    /// Archivos sin carpeta activa: se pregunta dónde van.
+    homeless: Vec<PathBuf>,
+    /// Teclado y ratón del equipo remoto bloqueados, y para qué conexión y
+    /// cuándo se pidió.
+    block: bool,
+    block_for: Option<(Instant, Instant)>,
 }
 
 #[derive(Default)]
@@ -87,6 +98,11 @@ impl Tab {
             panel_focus: false,
             files_for: None,
             toasts: Toasts::default(),
+            probe: None,
+            hush: None,
+            homeless: vec![],
+            block: false,
+            block_for: None,
         }
     }
 
@@ -121,8 +137,41 @@ impl Tab {
         (self.panel_open && !path.is_empty() && path != "/").then_some(path)
     }
 
+    /// Ctrl+V en la pantalla remota: van a la carpeta que esté delante allí.
+    pub fn paste_files(&mut self, files: Vec<PathBuf>) {
+        if self.probe.is_none() {
+            self.probe = Some((Probe::start(&self.session), files));
+        }
+    }
+
+    pub fn pasting(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    /// Texto copiado en el equipo remoto, salvo el de la averiguación.
+    pub fn take_clipboard(&mut self, ctx: &egui::Context) -> Option<String> {
+        let text = self.session.take_clipboard();
+        let Some((probe, _)) = &mut self.probe else {
+            return text.filter(|_| self.hush.is_none_or(|t| Instant::now() > t));
+        };
+        ctx.request_repaint_after(active_folder::TICK);
+        let folder = probe.poll(&self.session, text)?;
+        let files = self.probe.take()?.1;
+        self.hush = Some(Instant::now() + Duration::from_secs(1));
+        match folder {
+            Some(to) => self.upload_to(files, Some(to)),
+            None if self.session.is_connected() => self.homeless = files,
+            None => {}
+        }
+        None
+    }
+
     pub fn upload_files(&mut self, files: Vec<PathBuf>) {
         let to = self.target_folder();
+        self.upload_to(files, to);
+    }
+
+    fn upload_to(&mut self, files: Vec<PathBuf>, to: Option<String>) {
         let n = files.len();
         let what = if n == 1 { "1 elemento".into() } else { format!("{n} elementos") };
         self.toasts.info(format!("Copiando {what} {}", super::files::destination(to.as_deref())));
@@ -200,6 +249,7 @@ impl Tab {
             let at = area.center_bottom() - Vec2::new(0.0, 16.0);
             super::files::floating_progress(ui.ctx(), &self.session.files, &st, at);
         }
+        self.ask_where(ui.ctx());
         for e in self.session.files.take_events() {
             match e {
                 Event::Ok(t) => self.toasts.info(t),
@@ -221,10 +271,63 @@ impl Tab {
         {
             self.request_monitor(screens);
         }
+        if self.block && self.block_for.is_none_or(|b| b.0 != since) && self.session.caps().can_block_input() {
+            self.set_block(true);
+        }
+        // UltraVNC avisa si algo, como Ctrl+Alt+Supr, devolvió el control.
+        if self.block
+            && self.session.caps().local_input == Some(true)
+            && self.block_for.is_some_and(|b| b.0 == since && b.1.elapsed() > Duration::from_secs(2))
+        {
+            self.block = false;
+            self.toasts.error("El teclado y el ratón del equipo remoto ya no están bloqueados");
+        }
         if self.panel_open && self.files_for != Some(since) && self.can_send_files() {
             self.files_for = Some(since);
             let path = self.session.files.status().path;
             self.session.files.open((!path.is_empty()).then_some(path));
+        }
+    }
+
+    fn set_block(&mut self, on: bool) {
+        self.block = on;
+        if let State::Connected { since } = self.session.state() {
+            self.block_for = Some((since, Instant::now()));
+        }
+        self.session.send(Out::BlockInput(on));
+    }
+
+    fn ask_where(&mut self, ctx: &egui::Context) {
+        if self.homeless.is_empty() {
+            return;
+        }
+        self.popup_open = true;
+        let mut done = false;
+        let m = modal("sin-carpeta").show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("¿Dónde lo pego?");
+            ui.label(
+                "No hay una carpeta del Explorador delante en el equipo remoto. \
+                 Ábrela allí y vuelve a pegar, o elige aquí el destino.",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary("Elegir carpeta")).clicked() {
+                    self.panel_open = true;
+                    self.panel_focus = true;
+                    self.files_for = None;
+                    self.toasts.info("Abre la carpeta en el panel y pulsa Ctrl+V");
+                    done = true;
+                }
+                if ui.button("En el escritorio").clicked() {
+                    let files = std::mem::take(&mut self.homeless);
+                    self.upload_to(files, None);
+                }
+                done |= ui.button("Cancelar").clicked();
+            });
+        });
+        if done || m.should_close() {
+            self.homeless.clear();
         }
     }
 
@@ -329,6 +432,24 @@ impl Tab {
                     if item(ui, ico::KEYBOARD, name).clicked() {
                         self.chord(k);
                     }
+                }
+            });
+            let can_block = live && !self.conn.view_only && self.session.caps().can_block_input();
+            let hint = match (self.block, self.session.caps().can_block_input()) {
+                (true, _) => "Devolver el teclado y el ratón a quien esté ante el equipo remoto",
+                (_, true) => {
+                    "Bloquear el teclado y el ratón de quien esté ante el equipo remoto. \
+                     Según su configuración, UltraVNC también puede apagarle la pantalla."
+                }
+                _ => {
+                    "Este servidor no deja bloquear el teclado y el ratón remotos desde el visor. \
+                     En TightVNC se activa en el propio equipo: configuración del servidor, \
+                     «No local input during client sessions»."
+                }
+            };
+            ui.add_enabled_ui(can_block, |ui| {
+                if tool(ui, ico::LOCK, hint, self.block).clicked() {
+                    self.set_block(!self.block);
                 }
             });
             let gear = tool(ui, ico::GEAR, "Opciones de esta conexión", false);

@@ -189,7 +189,10 @@ impl App {
         if down && self.ctrl && matches!(letter, Some('c' | 'x')) {
             self.clipboard.copied_remotely();
         }
-        self.tabs[i].key(down, sym);
+        // Mientras se averigua la carpeta activa, teclear estorbaría.
+        if !(down && self.tabs[i].pasting()) {
+            self.tabs[i].key(down, sym);
+        }
     }
 
     /// Ctrl+V en el equipo remoto. `true` si eran archivos y ya van de camino.
@@ -209,7 +212,7 @@ impl App {
             t.toasts.error("Este servidor VNC no permite pegar archivos. Se puede con TightVNC y UltraVNC para Windows.");
             return false;
         }
-        t.upload_files(files);
+        t.paste_files(files);
         true
     }
 
@@ -432,8 +435,8 @@ impl eframe::App for App {
         }
 
         for i in 0..self.tabs.len() {
-            let t = &self.tabs[i];
-            if let Some(text) = t.session.take_clipboard()
+            let t = &mut self.tabs[i];
+            if let Some(text) = t.take_clipboard(&ctx)
                 && t.conn.clipboard
             {
                 self.clipboard.set(text);
