@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        servidor: [tightvnc, ultravnc]
+        servidor: [ninguno, tightvnc, ultravnc]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -23,11 +23,12 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: windows-${{ hashFiles('Cargo.lock') }}
+          key: windows-${{ matrix.servidor }}-${{ hashFiles('Cargo.lock') }}
       - name: Pruebas del programa
-        if: matrix.servidor == 'tightvnc'
+        if: matrix.servidor == 'ninguno'
         run: cargo test
       - name: Compilar la prueba con servidores
+        if: matrix.servidor != 'ninguno'
         run: cargo test --test windows_servers --no-run
       - name: Instalar TightVNC
         if: matrix.servidor == 'tightvnc'
@@ -62,6 +63,7 @@ jobs:
           Start-Process $exe -ArgumentList '-run'
           "RUSTVNC_RESTART=$exe" >> $env:GITHUB_ENV
       - name: Esperar al servidor
+        if: matrix.servidor != 'ninguno'
         run: |
           for ($i = 0; $i -lt 30; $i++) {
             if ((Test-NetConnection 127.0.0.1 -Port 5900 -WarningAction SilentlyContinue).TcpTestSucceeded) { exit 0 }
@@ -69,4 +71,5 @@ jobs:
           }
           Get-Process | Where-Object Name -match 'vnc'; exit 1
       - name: Probar con ${{ matrix.servidor }}
+        if: matrix.servidor != 'ninguno'
         run: cargo test --test windows_servers -- --ignored --nocapture ${{ matrix.servidor }}

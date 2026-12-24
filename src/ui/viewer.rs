@@ -1,12 +1,15 @@
 //! Una sesión en pantalla: imagen, ratón, barra de herramientas y avisos.
-use super::{ACCENT, CARD, MUTED, primary};
+use super::files::{Ask, Panel};
+use super::theme::*;
+use super::view::{Screens, Source, scale, step};
+use crate::files::Event;
 use crate::input::sym;
 use crate::rfb::Rect as Area;
 use crate::rfb::conn::Out;
 use crate::session::{Session, State};
-use crate::store::{CAN_SAVE_PASSWORDS, Connection, Quality, Store, protect};
+use crate::store::{CAN_SAVE_PASSWORDS, Connection, Quality, Screen, Store, Zoom, protect};
 use eframe::egui::{self, Color32, ColorImage, Pos2, RichText, Sense, TextureOptions, Vec2};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub struct Tab {
@@ -25,6 +28,22 @@ pub struct Tab {
     to_save: Option<String>,
     focus_password: bool,
     popup_open: bool,
+    /// Zoom anterior, para volver a él con el botón de ajustar.
+    last_zoom: Zoom,
+    /// Escala actual, y desplazamiento cuando la imagen no cabe.
+    scale: f32,
+    offset: Vec2,
+    scroll_to: Option<Vec2>,
+    /// Marcando una zona con el ratón; dentro, la primera esquina.
+    marking: Option<Option<(f32, f32)>>,
+    /// Conexión a la que ya se pidió el monitor elegido (UltraVNC).
+    monitor_for: Option<Instant>,
+    pub panel_open: bool,
+    panel: Panel,
+    /// El teclado es del panel de archivos y no del equipo remoto.
+    panel_focus: bool,
+    files_for: Option<Instant>,
+    pub toasts: Toasts,
 }
 
 #[derive(Default)]
@@ -32,12 +51,13 @@ pub struct Response {
     pub changed: bool,
     pub toggle_fullscreen: bool,
     pub close: bool,
+    pub ask: Option<Ask>,
+    /// Archivos ya bajados que hay que poner en el portapapeles.
+    pub copied: Vec<PathBuf>,
 }
 
 const UV: egui::Rect = egui::Rect { min: Pos2::new(0.0, 0.0), max: Pos2::new(1.0, 1.0) };
-const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
-const AMBER: Color32 = Color32::from_rgb(240, 180, 70);
-const RED: Color32 = Color32::from_rgb(235, 95, 85);
+const FULL_AREA: Area = Area { x: 0, y: 0, w: 0, h: 0 };
 
 impl Tab {
     pub fn new(conn: Connection, session: Session) -> Self {
@@ -56,6 +76,17 @@ impl Tab {
             to_save: None,
             focus_password: true,
             popup_open: false,
+            last_zoom: Zoom::Percent(100),
+            scale: 1.0,
+            offset: Vec2::ZERO,
+            scroll_to: None,
+            marking: None,
+            monitor_for: None,
+            panel_open: false,
+            panel: Panel::default(),
+            panel_focus: false,
+            files_for: None,
+            toasts: Toasts::default(),
         }
     }
 
@@ -67,8 +98,35 @@ impl Tab {
         }
     }
 
+    /// El ratón maneja el equipo remoto.
+    fn controls(&self) -> bool {
+        !self.conn.view_only
+            && !self.popup_open
+            && self.marking.is_none()
+            && self.session.is_connected()
+    }
+
+    /// Y el teclado también.
     pub fn takes_input(&self) -> bool {
-        !self.conn.view_only && !self.popup_open && self.session.is_connected()
+        self.controls() && !(self.panel_open && self.panel_focus)
+    }
+
+    pub fn can_send_files(&self) -> bool {
+        !self.conn.view_only && self.session.is_connected() && self.session.caps().files().is_some()
+    }
+
+    /// Carpeta donde cae lo que se pega o se arrastra; `None` es el escritorio.
+    pub fn target_folder(&self) -> Option<String> {
+        let path = self.session.files.status().path;
+        (self.panel_open && !path.is_empty() && path != "/").then_some(path)
+    }
+
+    pub fn upload_files(&mut self, files: Vec<PathBuf>) {
+        let to = self.target_folder();
+        let n = files.len();
+        let what = if n == 1 { "1 elemento".into() } else { format!("{n} elementos") };
+        self.toasts.info(format!("Copiando {what} a {}", super::files::destination(to.as_deref())));
+        self.session.files.upload(files, to);
     }
 
     pub fn key(&self, down: bool, sym: u32) {
@@ -95,34 +153,115 @@ impl Tab {
 
     pub fn show(&mut self, ui: &mut egui::Ui, fullscreen: bool) -> Response {
         let mut out = Response::default();
+        self.popup_open = false;
+        let screens = {
+            let monitors = self.session.caps().monitors;
+            Screens::new(&self.session.framebuffer().lock().unwrap(), monitors, self.conn.split)
+        };
+        self.sync_connection(&screens);
         if !fullscreen {
             egui::Panel::top("herramientas")
-                .frame(egui::Frame::new().fill(CARD).inner_margin(egui::Margin::symmetric(8, 5)))
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(8, 5)))
                 .show_separator_line(false)
-                .show(ui, |ui| self.toolbar(ui, false, &mut out));
+                .show(ui, |ui| self.toolbar(ui, false, &screens, &mut out));
         }
         self.upload(ui.ctx());
+        if self.panel_open {
+            let live = self.can_send_files();
+            let r = egui::Panel::right("archivos")
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(12))
+                .default_size(360.0)
+                .size_range(300.0..=620.0)
+                .show(ui, |ui| self.panel.show(ui, &self.session.files, live, self.panel_focus));
+            let press = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+            if press.is_some_and(|p| r.response.rect.contains(p)) {
+                self.panel_focus = true;
+            }
+            self.popup_open |= r.inner.modal;
+            out.ask = r.inner.ask;
+            if r.inner.close {
+                self.panel_open = false;
+            }
+        }
         let area = egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::from_rgb(12, 13, 16)))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(10, 11, 14)))
             .show(ui, |ui| {
-                self.screen(ui);
+                self.screen(ui, &screens, fullscreen, &mut out);
                 ui.max_rect()
             })
             .inner;
         if fullscreen {
-            self.floating_bar(ui.ctx(), &mut out);
+            self.floating_bar(ui.ctx(), area, &screens, &mut out);
         }
         self.overlay(ui.ctx(), area, &mut out);
+        for e in self.session.files.take_events() {
+            match e {
+                Event::Ok(t) => self.toasts.info(t),
+                Event::Error(t) if t == "Cancelado" => self.toasts.info(t),
+                Event::Error(t) => self.toasts.error(t),
+                Event::Clipboard(p) => out.copied = p,
+            }
+        }
+        self.toasts.show(ui.ctx(), area.max - Vec2::splat(16.0));
         out
     }
 
-    fn floating_bar(&mut self, ctx: &egui::Context, out: &mut Response) {
+    /// Lo que hay que repetir cada vez que se vuelve a conectar.
+    fn sync_connection(&mut self, screens: &Screens) {
+        let State::Connected { since } = self.session.state() else { return };
+        if screens.source == Source::Switch
+            && self.monitor_for != Some(since)
+            && matches!(self.conn.screen, Screen::One(_))
+        {
+            self.request_monitor(screens);
+        }
+        if self.panel_open && self.files_for != Some(since) && self.can_send_files() {
+            self.files_for = Some(since);
+            let path = self.session.files.status().path;
+            self.session.files.open((!path.is_empty()).then_some(path));
+        }
+    }
+
+    fn request_monitor(&mut self, screens: &Screens) {
+        if let State::Connected { since } = self.session.state() {
+            self.monitor_for = Some(since);
+        }
+        let index = match self.conn.screen {
+            Screen::One(i) => Some(i),
+            _ => None,
+        };
+        self.session.send(Out::Monitor { index, count: screens.count as u8 });
+    }
+
+    fn choose(&mut self, screen: Screen, screens: &Screens, out: &mut Response) {
+        self.conn.screen = screen;
+        self.scroll_to = Some(Vec2::ZERO);
+        out.changed = true;
+        if screens.source == Source::Switch && !matches!(screen, Screen::Zone(..)) {
+            self.request_monitor(screens);
+        }
+    }
+
+    fn set_zoom(&mut self, z: Zoom, out: &mut Response) {
+        if self.conn.zoom != Zoom::Fit {
+            self.last_zoom = self.conn.zoom;
+        }
+        self.conn.zoom = z;
+        out.changed = true;
+    }
+
+    fn floating_bar(
+        &mut self,
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        screens: &Screens,
+        out: &mut Response,
+    ) {
         let id = egui::Id::unique("barra-flotante");
-        let screen = ctx.content_rect();
         let open: bool = ctx.data(|d| d.get_temp(id)).unwrap_or(false);
         let mouse = ctx.input(|i| i.pointer.latest_pos());
         let wanted = match mouse {
-            Some(p) if open => p.y < screen.min.y + 60.0,
+            Some(p) if open => p.y < screen.min.y + 64.0,
             // Zona estrecha y centrada, para no estorbar al usar el borde remoto.
             Some(p) => p.y <= screen.min.y + 1.0 && (p.x - screen.center().x).abs() < 200.0,
             None => false,
@@ -131,11 +270,14 @@ impl Tab {
         ctx.data_mut(|d| d.insert_temp(id, show));
         if show {
             egui::Area::new(id)
-                .anchor(egui::Align2::CENTER_TOP, Vec2::ZERO)
+                .pivot(egui::Align2::CENTER_TOP)
+                .fixed_pos(screen.center_top() + Vec2::new(0.0, 6.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    egui::Frame::new().fill(CARD).corner_radius(8).inner_margin(8).show(ui, |ui| {
-                        self.toolbar(ui, true, out);
+                    let line = egui::Stroke::new(1.0, BORDER);
+                    let frame = egui::Frame::new().fill(PANEL).stroke(line).corner_radius(12);
+                    frame.inner_margin(6).show(ui, |ui| {
+                        self.toolbar(ui, true, screens, out);
                     });
                 });
         } else if mouse.is_none() {
@@ -143,87 +285,208 @@ impl Tab {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, fullscreen: bool, out: &mut Response) {
-        let mut popup = false;
+    fn toolbar(&mut self, ui: &mut egui::Ui, fullscreen: bool, screens: &Screens, out: &mut Response) {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let live = self.session.is_connected();
-            let fs = if fullscreen { "Salir de pantalla completa" } else { "Pantalla completa" };
-            if ui.button(fs).on_hover_text("Ctrl+Alt+Mayús+F").clicked() {
-                out.toggle_fullscreen = true;
-            }
-            let fit = if self.conn.fit { "Tamaño real" } else { "Ajustar a la ventana" };
-            if ui.button(fit).clicked() {
-                self.conn.fit = !self.conn.fit;
-                out.changed = true;
-            }
+            self.screen_picker(ui, screens, out);
+            separator(ui);
+            self.zoom_buttons(ui, out);
+            separator(ui);
+
+            let caps = self.session.caps().files().is_some();
+            let hint = match (caps, self.conn.view_only) {
+                (_, true) => "Archivos: no disponible en modo «solo ver»",
+                (true, _) => "Archivos del equipo remoto",
+                _ => "Este servidor VNC no permite transferir archivos. \
+                      Se puede con TightVNC y UltraVNC para Windows.",
+            };
+            ui.add_enabled_ui(self.panel_open || self.can_send_files(), |ui| {
+                if tool(ui, ico::FOLDER_OPEN, hint, self.panel_open).clicked() {
+                    self.panel_open = !self.panel_open;
+                    self.panel_focus = self.panel_open;
+                    self.files_for = None;
+                }
+            });
             let keys = ui.add_enabled_ui(live && !self.conn.view_only, |ui| {
-                ui.menu_button("Enviar teclas", |ui| {
-                    let (c, a) = (sym::CTRL_L, sym::ALT_L);
-                    for (name, k) in [
-                        ("Ctrl+Alt+Supr", &[c, a, sym::DELETE][..]),
-                        ("Ctrl+Mayús+Esc", &[c, sym::SHIFT_L, sym::ESCAPE]),
-                        ("Alt+Tab", &[a, sym::TAB]),
-                        ("Alt+F4", &[a, sym::F1 + 3]),
-                        ("Tecla Windows", &[sym::SUPER_L]),
-                    ] {
-                        if ui.button(name).clicked() {
-                            self.chord(k);
-                            ui.close();
-                        }
+                tool(ui, ico::KEYBOARD, "Enviar teclas especiales", false)
+            });
+            self.popup_open |= menu(&keys.inner, false, |ui| {
+                let (c, a) = (sym::CTRL_L, sym::ALT_L);
+                for (name, k) in [
+                    ("Ctrl+Alt+Supr", &[c, a, sym::DELETE][..]),
+                    ("Ctrl+Mayús+Esc", &[c, sym::SHIFT_L, sym::ESCAPE]),
+                    ("Alt+Tab", &[a, sym::TAB]),
+                    ("Alt+F4", &[a, sym::F1 + 3]),
+                    ("Tecla Windows", &[sym::SUPER_L]),
+                ] {
+                    if item(ui, ico::KEYBOARD, name).clicked() {
+                        self.chord(k);
                     }
-                })
-                .inner
-                .is_some()
-            });
-            popup |= keys.inner;
-            let menu = egui::containers::menu::MenuButton::new("Opciones").config(
-                egui::containers::menu::MenuConfig::new()
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-            );
-            let (_, inner) = menu.ui(ui, |ui| {
-                let c = &mut self.conn;
-                let mut view = false;
-                if ui.checkbox(&mut c.auto_reconnect, "Reconectar automáticamente").changed() {
-                    self.session.set_auto_reconnect(c.auto_reconnect);
-                    out.changed = true;
-                }
-                view |= ui.checkbox(&mut c.view_only, "Solo ver, sin controlar").changed();
-                out.changed |= ui.checkbox(&mut c.clipboard, "Compartir el portapapeles").changed();
-                if cfg!(windows) {
-                    out.changed |= ui
-                        .checkbox(&mut c.grab_keys, "Enviar la tecla Windows y Alt+Tab al remoto")
-                        .changed();
-                }
-                ui.separator();
-                ui.label(RichText::new("Calidad de imagen").color(MUTED));
-                for q in Quality::ALL {
-                    view |= ui.radio_value(&mut c.quality, q, q.label()).changed();
-                }
-                if view {
-                    self.session.set_view(c.quality.jpeg(), c.view_only);
-                    out.changed = true;
                 }
             });
-            popup |= inner.is_some();
+            let gear = tool(ui, ico::GEAR, "Opciones de esta conexión", false);
+            self.popup_open |= menu(&gear, true, |ui| self.options(ui, out));
+
+            let fs = |ui: &mut egui::Ui, out: &mut Response| {
+                let (i, t) = if fullscreen {
+                    (ico::SHRINK, "Salir de pantalla completa (Ctrl+Alt+Mayús+F)")
+                } else {
+                    (ico::EXPAND, "Pantalla completa (Ctrl+Alt+Mayús+F)")
+                };
+                out.toggle_fullscreen |= tool(ui, i, t, false).clicked();
+            };
             if fullscreen {
-                if ui.button("Desconectar").clicked() {
-                    out.close = true;
-                }
+                separator(ui);
+                fs(ui, out);
+                out.close |= tool(ui, ico::POWER, "Desconectar", false).clicked();
                 return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (w, h) = {
-                    let f = self.session.framebuffer().lock().unwrap();
-                    (f.w, f.h)
-                };
-                let name = self.session.remote_name();
+                fs(ui, out);
                 if live {
-                    let t = RichText::new(format!("{name}  {w}×{h}")).color(MUTED);
-                    ui.add(egui::Label::new(t).truncate());
+                    let (w, h) = {
+                        let f = self.session.framebuffer().lock().unwrap();
+                        (f.w, f.h)
+                    };
+                    let t = format!("{}  ·  {w}×{h}", self.session.remote_name());
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(t).size(12.5).color(MUTED)).truncate());
                 }
             });
         });
-        self.popup_open = popup;
+    }
+
+    fn options(&mut self, ui: &mut egui::Ui, out: &mut Response) {
+        ui.set_min_width(290.0);
+        let c = &mut self.conn;
+        let mut view = false;
+        if ui.checkbox(&mut c.auto_reconnect, "Reconectar automáticamente").changed() {
+            self.session.set_auto_reconnect(c.auto_reconnect);
+            out.changed = true;
+        }
+        view |= ui.checkbox(&mut c.view_only, "Solo ver, sin controlar").changed();
+        out.changed |= ui.checkbox(&mut c.clipboard, "Compartir el portapapeles").changed();
+        if cfg!(windows) {
+            out.changed |= ui
+                .checkbox(&mut c.grab_keys, "Enviar la tecla Windows y Alt+Tab al remoto")
+                .changed();
+        }
+        ui.separator();
+        section(ui, "Calidad de imagen");
+        for q in Quality::ALL {
+            view |= ui.radio_value(&mut c.quality, q, q.label()).changed();
+        }
+        if view {
+            if c.view_only {
+                self.panel_open = false;
+            }
+            self.session.set_view(c.quality.jpeg(), c.view_only);
+            out.changed = true;
+        }
+    }
+
+    fn screen_picker(&mut self, ui: &mut egui::Ui, screens: &Screens, out: &mut Response) {
+        let now = self.conn.screen;
+        let many = screens.count > 1;
+        if many && screens.count <= 6 {
+            egui::Frame::new().fill(BG).corner_radius(9).inner_margin(2).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for i in 0..screens.count as u8 {
+                    let r = pill(ui, &(i + 1).to_string(), now == Screen::One(i));
+                    if r.on_hover_text(format!("Ver solo la pantalla {}", i + 1)).clicked() {
+                        self.choose(Screen::One(i), screens, out);
+                    }
+                }
+                let r = pill(ui, "Todas", now == Screen::All);
+                if r.on_hover_text("Ver todas las pantallas").clicked() {
+                    self.choose(Screen::All, screens, out);
+                }
+            });
+        }
+        let zone = matches!(now, Screen::Zone(..));
+        let lit = zone || (!many && self.marking.is_some());
+        let r = tool(ui, ico::MONITOR, "Elegir qué parte de la pantalla se ve", lit);
+        let mut pick = None;
+        let mut split = None;
+        let open = menu(&r, false, |ui| {
+            section(ui, "Ver");
+            if entry(ui, ico::MONITOR, "Todo el escritorio", now == Screen::All).clicked() {
+                pick = Some(Screen::All);
+            }
+            if many {
+                for i in 0..screens.count as u8 {
+                    let on = now == Screen::One(i);
+                    if entry(ui, ico::MONITOR, &format!("Pantalla {}", i + 1), on).clicked() {
+                        pick = Some(Screen::One(i));
+                    }
+                }
+            }
+            if entry(ui, ico::CROP, "Marcar una zona…", zone).clicked() {
+                self.marking = Some(None);
+                self.release_buttons();
+            }
+            ui.separator();
+            section(ui, "Pantallas del equipo remoto");
+            for (name, s) in [
+                ("Detectar", None),
+                ("Una sola", Some((1, 1))),
+                ("2, una al lado de otra", Some((2, 1))),
+                ("3, una al lado de otra", Some((3, 1))),
+                ("2, una encima de otra", Some((1, 2))),
+                ("4, en dos filas", Some((2, 2))),
+            ] {
+                let on = self.conn.split == s;
+                if entry(ui, if on { ico::DONE } else { "" }, name, on).clicked() {
+                    split = Some(s);
+                }
+            }
+        });
+        self.popup_open |= open;
+        if let Some(s) = pick {
+            self.choose(s, screens, out);
+        }
+        if let Some(s) = split {
+            // La imagen recortada por el servidor no se puede dividir.
+            if screens.source == Source::Switch && now != Screen::All {
+                self.choose(Screen::All, screens, out);
+            }
+            self.conn.split = s;
+            self.conn.screen = Screen::All;
+            out.changed = true;
+        }
+    }
+
+    fn zoom_buttons(&mut self, ui: &mut egui::Ui, out: &mut Response) {
+        let fit = self.conn.zoom == Zoom::Fit;
+        if tool(ui, ico::ZOOM_OUT, "Alejar", false).clicked() {
+            self.set_zoom(step(self.scale, false), out);
+        }
+        let text = format!("{:.0} %", self.scale * 100.0);
+        let b = egui::Button::new(RichText::new(text).size(13.0)).frame(false);
+        let r = ui.add_sized([52.0, 30.0], b).on_hover_text("Elegir el zoom");
+        self.popup_open |= menu(&r, false, |ui| {
+            for (name, z) in [("Ajustar a la ventana", Zoom::Fit), ("Ajustar al ancho", Zoom::Width)] {
+                if entry(ui, ico::SHRINK, name, self.conn.zoom == z).clicked() {
+                    self.set_zoom(z, out);
+                }
+            }
+            ui.separator();
+            for p in [50, 75, 100, 125, 150, 200] {
+                let z = Zoom::Percent(p);
+                let name = if p == 100 { "100 % (tamaño real)".into() } else { format!("{p} %") };
+                if entry(ui, ico::ZOOM_IN, &name, self.conn.zoom == z).clicked() {
+                    self.set_zoom(z, out);
+                }
+            }
+        });
+        if tool(ui, ico::ZOOM_IN, "Acercar", false).clicked() {
+            self.set_zoom(step(self.scale, true), out);
+        }
+        let hint = if fit { "Quitar el ajuste a la ventana" } else { "Ajustar a la ventana" };
+        if tool(ui, ico::SHRINK, hint, fit).clicked() {
+            self.set_zoom(if fit { self.last_zoom } else { Zoom::Fit }, out);
+        }
     }
 
     fn upload(&mut self, ctx: &egui::Context) {
@@ -256,43 +519,117 @@ impl Tab {
         }
     }
 
-    fn screen(&mut self, ui: &mut egui::Ui) {
+    fn screen(&mut self, ui: &mut egui::Ui, screens: &Screens, fullscreen: bool, out: &mut Response) {
         let Some(tex) = &self.tex else { return };
         let (id, px) = (tex.id(), tex.resolution_vec2());
-        let avail = ui.available_size();
-        let one = 1.0 / ui.ctx().pixels_per_point();
-        if self.conn.fit {
-            let k = (avail.x / px.x).min(avail.y / px.y);
-            // A tamaño casi real, el píxel exacto se ve mejor que el escalado.
-            let k = if (k / one - 1.0).abs() < 0.01 { one } else { k };
-            let r = egui::Rect::from_center_size(ui.max_rect().center(), px * k);
-            self.canvas(ui, r, id, k);
+        // Para marcar una zona hay que ver el escritorio entero.
+        let (area, zoom) = if self.marking.is_some() {
+            (Area { w: px.x as usize, h: px.y as usize, ..FULL_AREA }, Zoom::Fit)
         } else {
-            egui::ScrollArea::both()
-                .auto_shrink(false)
-                .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
-                .show(ui, |ui| {
-                    let size = px * one;
-                    let (r, _) = ui.allocate_exact_size(size.max(avail), Sense::hover());
-                    self.canvas(ui, egui::Rect::from_center_size(r.center(), size), id, one);
-                });
+            (screens.area(self.conn.screen, px.x as usize, px.y as usize), self.conn.zoom)
+        };
+        let size = Vec2::new(area.w as f32, area.h as f32);
+        let ppp = ui.ctx().pixels_per_point();
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let room = ui.available_size();
+        let before = self.scale;
+        self.scale = scale(zoom, (size.x, size.y), (room.x * ppp, room.y * ppp));
+        if zoom == Zoom::Width && size.y * self.scale > room.y * ppp {
+            // Deja sitio a la barra vertical, que si no taparía el borde.
+            let bar = ui.spacing().scroll.allocated_width();
+            self.scale = scale(zoom, (size.x, size.y), ((room.x - bar) * ppp, room.y * ppp));
+        }
+        let k = self.scale / ppp;
+        let shown = size * k;
+        let whole = shown.x <= room.x + 0.5 && shown.y <= room.y + 0.5;
+        if whole {
+            self.offset = Vec2::ZERO;
+            self.scroll_to = None;
+            let r = egui::Rect::from_center_size(ui.max_rect().center(), shown);
+            self.canvas(ui, r, id, k, area, out);
+            return;
+        }
+        if before != self.scale && self.scroll_to.is_none() {
+            // Al cambiar el zoom, el centro de lo que se veía sigue en el centro.
+            let center = (self.offset + room / 2.0) / (before / ppp).max(0.001);
+            self.scroll_to = Some(center * k - room / 2.0);
+        }
+        if fullscreen && self.buttons == 0 && !self.popup_open {
+            self.pan_at_edges(ui, shown, room);
+        }
+        let mut scroll = egui::ScrollArea::both()
+            .id_salt("lienzo")
+            .auto_shrink(false)
+            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR);
+        if let Some(o) = self.scroll_to.take() {
+            scroll = scroll.scroll_offset(o.clamp(Vec2::ZERO, (shown - room).max(Vec2::ZERO)));
+        }
+        let r = scroll.show(ui, |ui| {
+            let (r, _) = ui.allocate_exact_size(shown.max(ui.available_size()), Sense::hover());
+            self.canvas(ui, egui::Rect::from_center_size(r.center(), shown), id, k, area, out);
+        });
+        self.offset = r.state.clamped_offset();
+    }
+
+    /// A pantalla completa la imagen se desliza al acercar el ratón al borde.
+    fn pan_at_edges(&mut self, ui: &egui::Ui, shown: Vec2, room: Vec2) {
+        const EDGE: f32 = 28.0;
+        let r = ui.max_rect();
+        let Some(p) = ui.input(|i| i.pointer.latest_pos()).filter(|p| r.contains(*p)) else { return };
+        let pull = |p: f32, a: f32, b: f32| {
+            if p < a + EDGE {
+                (p - a - EDGE) / EDGE
+            } else if p > b - EDGE {
+                (p - b + EDGE) / EDGE
+            } else {
+                0.0
+            }
+        };
+        let v = Vec2::new(pull(p.x, r.min.x, r.max.x), pull(p.y, r.min.y, r.max.y));
+        let dt = ui.input(|i| i.stable_dt).min(0.05);
+        let to = (self.offset + v * 1400.0 * dt).clamp(Vec2::ZERO, (shown - room).max(Vec2::ZERO));
+        if (to - self.offset).length() > 0.1 {
+            self.scroll_to = Some(to);
+            ui.ctx().request_repaint();
         }
     }
 
-    fn canvas(&mut self, ui: &mut egui::Ui, r: egui::Rect, tex: egui::TextureId, k: f32) {
+    fn canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        r: egui::Rect,
+        tex: egui::TextureId,
+        k: f32,
+        area: Area,
+        out: &mut Response,
+    ) {
         let ppp = ui.ctx().pixels_per_point();
         let r = egui::Rect::from_min_size(
             Pos2::new((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp),
             r.size(),
         );
-        ui.painter().image(tex, r, UV, Color32::WHITE);
+        let total = self.tex.as_ref().map_or(Vec2::ONE, |t| t.resolution_vec2());
+        let min = Vec2::new(area.x as f32, area.y as f32);
+        let uv = egui::Rect::from_min_size(
+            (min / total).to_pos2(),
+            Vec2::new(area.w as f32, area.h as f32) / total,
+        );
+        ui.painter().image(tex, r, uv, Color32::WHITE);
         let resp = ui.interact(r, ui.scope_id().with("lienzo"), Sense::click_and_drag());
-        if !self.takes_input() {
+        if self.marking.is_some() {
+            self.mark_zone(ui, r, k, &resp, out);
+            return;
+        }
+        if !self.controls() {
             self.buttons = 0;
             return;
         }
         let over = resp.contains_pointer();
-        self.mouse(ui, r, k, over);
+        if over && ui.input(|i| i.pointer.any_pressed()) {
+            self.panel_focus = false;
+            ui.ctx().memory_mut(|m| m.stop_text_input());
+        }
+        self.mouse(ui, r, k, area, over);
         if over
             && let Some(p) = ui.input(|i| i.pointer.latest_pos())
             && let Some((t, hot)) = &self.cursor
@@ -305,11 +642,70 @@ impl Tab {
         }
     }
 
-    fn mouse(&mut self, ui: &egui::Ui, r: egui::Rect, k: f32, over: bool) {
-        let (w, h) = (r.width() / k, r.height() / k);
+    fn mark_zone(
+        &mut self,
+        ui: &mut egui::Ui,
+        r: egui::Rect,
+        k: f32,
+        resp: &egui::Response,
+        out: &mut Response,
+    ) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        let mouse = ui.input(|i| i.pointer.latest_pos()).map(|p| r.clamp(p));
+        if resp.drag_started()
+            && let Some(p) = ui.input(|i| i.pointer.press_origin())
+        {
+            let v = (r.clamp(p) - r.min) / k;
+            self.marking = Some(Some((v.x, v.y)));
+        }
+        let start = self.marking.flatten().map(|(x, y)| r.min + Vec2::new(x, y) * k);
+        let p = ui.painter();
+        let veil = Color32::from_black_alpha(120);
+        if let (Some(a), Some(b)) = (start, mouse) {
+            let z = egui::Rect::from_two_pos(a, b);
+            for part in [
+                egui::Rect::from_min_max(r.min, Pos2::new(r.max.x, z.min.y)),
+                egui::Rect::from_min_max(Pos2::new(r.min.x, z.max.y), r.max),
+                egui::Rect::from_min_max(Pos2::new(r.min.x, z.min.y), Pos2::new(z.min.x, z.max.y)),
+                egui::Rect::from_min_max(Pos2::new(z.max.x, z.min.y), Pos2::new(r.max.x, z.max.y)),
+            ] {
+                p.rect_filled(part, 0.0, veil);
+            }
+            p.rect_stroke(z, 0.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+            if resp.drag_stopped() {
+                let v = |p: Pos2| ((p - r.min) / k).round();
+                let (a, s) = (v(z.min), v(z.max) - v(z.min));
+                if s.x >= 32.0 && s.y >= 32.0 {
+                    self.conn.screen = Screen::Zone(a.x as u16, a.y as u16, s.x as u16, s.y as u16);
+                    out.changed = true;
+                    self.marking = None;
+                } else {
+                    self.marking = Some(None);
+                }
+            }
+        } else {
+            p.rect_filled(r, 0.0, veil);
+            let g = p.layout_no_wrap(
+                "Arrastra para marcar la zona que quieres ver. Esc para cancelar.".into(),
+                bold(15.0),
+                Color32::WHITE,
+            );
+            let at = egui::Rect::from_center_size(r.center(), g.size());
+            p.rect_filled(at.expand2(Vec2::new(18.0, 12.0)), 10.0, PANEL);
+            p.galley(at.min, g, Color32::WHITE);
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.marking = None;
+        }
+    }
+
+    fn mouse(&mut self, ui: &egui::Ui, r: egui::Rect, k: f32, area: Area, over: bool) {
+        let axis = |v: f32, min: usize, len: usize| {
+            (min + (v.max(0.0) as usize).min(len - 1)).min(u16::MAX.into()) as u16
+        };
         let to_remote = |p: Pos2| {
             let v = (p - r.min) / k;
-            (v.x.clamp(0.0, w - 1.0) as u16, v.y.clamp(0.0, h - 1.0) as u16)
+            (axis(v.x, area.x, area.w), axis(v.y, area.y, area.h))
         };
         // Uno a uno y en orden: un doble clic rápido cabe en un fotograma.
         for e in ui.input(|i| i.events.clone()) {
@@ -380,10 +776,10 @@ impl Tab {
             .fixed_pos(area.center())
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(super::PANEL)
-                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(62, 67, 79)))
-                    .corner_radius(10)
-                    .inner_margin(22)
+                    .fill(PANEL)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(16)
+                    .inner_margin(24)
                     .show(ui, |ui| {
                         ui.set_width(360.0);
                         self.card(ui, state, out);
@@ -393,7 +789,7 @@ impl Tab {
 
     fn card(&mut self, ui: &mut egui::Ui, state: State, out: &mut Response) {
         let title = |ui: &mut egui::Ui, t: &str| {
-            ui.label(RichText::new(t).size(19.0).strong());
+            ui.label(RichText::new(t).font(bold(19.0)));
         };
         let had_picture = self.tex.is_some();
         match state {
@@ -523,6 +919,14 @@ impl Tab {
             let _ = w.write_image_data(&px);
         }
     }
+}
+
+/// Número de pantalla en el selector.
+fn pill(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
+    let color = if on { Color32::WHITE } else { MUTED };
+    let t = RichText::new(text).font(bold(13.0)).color(color);
+    let b = egui::Button::new(t).fill(if on { ACCENT } else { Color32::TRANSPARENT });
+    ui.add(b.stroke(egui::Stroke::NONE).corner_radius(7).min_size(Vec2::new(30.0, 28.0)))
 }
 
 pub fn load_thumbnail(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {

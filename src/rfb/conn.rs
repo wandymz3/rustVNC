@@ -365,7 +365,8 @@ fn writer(mut w: TcpStream, rx: Receiver<Out>, life: &Life, t: Timing, pending: 
         if sent > 1024 {
             raw_until = life.now() + 60_000;
         }
-        let _ = pending.fetch_update(Relaxed, Relaxed, |p| Some(p.saturating_sub(sent)));
+        // Nadie más resta, así que no puede bajar de cero.
+        pending.fetch_sub(sent.min(pending.load(Relaxed)), Relaxed);
     }
 }
 

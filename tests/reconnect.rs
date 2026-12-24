@@ -46,10 +46,14 @@ fn waiting(s: &Session) {
 
 /// Acepta un visor. Devuelve si la contraseña era la esperada.
 fn accept(l: &TcpListener, pw: Option<&str>, size: (u16, u16)) -> (TcpStream, bool) {
-    let mut s = l.accept().unwrap().0;
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    s.write_all(b"RFB 003.008\n").unwrap();
-    s.read_exact(&mut [0; 12]).unwrap();
+    // Un intento que el visor ya abandonó puede seguir en la cola.
+    let mut s = loop {
+        let mut s = l.accept().unwrap().0;
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        if s.write_all(b"RFB 003.008\n").and_then(|_| s.read_exact(&mut [0; 12])).is_ok() {
+            break s;
+        }
+    };
     s.write_all(&[1, if pw.is_some() { 2 } else { 1 }]).unwrap();
     s.read_exact(&mut [0; 1]).unwrap();
     if let Some(pw) = pw {

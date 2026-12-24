@@ -107,11 +107,16 @@ fn exercise(port: u16, tight: bool) {
     ok(&s, "eliminar");
     assert_eq!(list(&s, Some(&remote)).entries.len(), 1);
 
+    let t = Instant::now();
     s.cut_text("portapapeles ñ".into());
-    wait("portapapeles", &s, || {
-        let t = arboard::Clipboard::new().ok()?.get_text().ok()?;
-        (t == "portapapeles ñ").then_some(())
-    });
+    loop {
+        let got = arboard::Clipboard::new().and_then(|mut c| c.get_text());
+        if got.as_deref().is_ok_and(|t| t == "portapapeles ñ") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "portapapeles: {got:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // El sondeo de vida no debe confundir un escritorio quieto con un corte.
     std::thread::sleep(Duration::from_secs(20));

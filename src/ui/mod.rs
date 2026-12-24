@@ -1,21 +1,31 @@
 //! Ventana principal: pestaña de inicio más una por sesión.
+mod clipboard;
+mod files;
 mod home;
+mod theme;
+mod view;
 mod viewer;
 
-use crate::input::KeyEvent;
+use crate::input::{KeyEvent, sym};
 #[cfg(not(windows))]
 use crate::input::fallback;
 use crate::session::{Config, Policy, Session};
 use crate::store::{Connection, Store, unprotect};
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2, ViewportCommand};
-use std::time::{Duration, Instant};
+use clipboard::Clipboard;
+use eframe::egui::{self, Color32, Vec2, ViewportCommand};
+use files::Ask;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+use theme::*;
 use viewer::Tab;
 
-pub const ACCENT: Color32 = Color32::from_rgb(222, 107, 53);
-const BG: Color32 = Color32::from_rgb(24, 26, 31);
-const PANEL: Color32 = Color32::from_rgb(33, 36, 43);
-const CARD: Color32 = Color32::from_rgb(42, 46, 55);
-const MUTED: Color32 = Color32::from_rgb(150, 156, 168);
+/// Lo elegido en un cuadro de Windows, para la conexión con ese id.
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Picked {
+    Upload(Vec<PathBuf>, Option<String>),
+    Download(Vec<(String, bool)>, PathBuf),
+}
 
 pub struct App {
     store: Store,
@@ -25,47 +35,21 @@ pub struct App {
     fullscreen: bool,
     notice: Option<String>,
     clipboard: Clipboard,
+    ctrl: bool,
+    /// Ctrl+V convertido en una subida: la V no debe llegar al remoto.
+    hold_v: bool,
+    picked: (Sender<(String, Picked)>, Receiver<(String, Picked)>),
     #[cfg(windows)]
-    keys: std::sync::mpsc::Receiver<KeyEvent>,
+    keys: Receiver<KeyEvent>,
     #[cfg(not(windows))]
     keyboard: fallback::Keyboard,
     #[cfg(not(windows))]
     pending_keys: Vec<KeyEvent>,
 }
 
-/// Portapapeles local, consultado de vez en cuando para detectar cambios.
-struct Clipboard {
-    dev: Option<arboard::Clipboard>,
-    last: Option<String>,
-    checked: Instant,
-}
-
-impl Clipboard {
-    fn poll(&mut self) -> Option<String> {
-        if self.checked.elapsed() < Duration::from_millis(500) {
-            return None;
-        }
-        self.checked = Instant::now();
-        let t = self.dev.as_mut()?.get_text().ok()?;
-        if t.is_empty() || self.last.as_ref() == Some(&t) {
-            return None;
-        }
-        self.last = Some(t.clone());
-        Some(t)
-    }
-    fn set(&mut self, t: String) {
-        #[cfg(windows)]
-        let t = t.replace("\r\n", "\n").replace('\n', "\r\n");
-        if let Some(d) = &mut self.dev {
-            let _ = d.set_text(t.clone());
-        }
-        self.last = Some(t);
-    }
-}
-
 impl App {
     pub fn new(cc: &eframe::CreationContext, open: Option<(String, u16)>) -> Self {
-        style(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx);
         let (store, notice) = Store::load();
         #[cfg(windows)]
         let keys = {
@@ -79,11 +63,10 @@ impl App {
             current: None,
             fullscreen: false,
             notice,
-            clipboard: Clipboard {
-                dev: arboard::Clipboard::new().ok(),
-                last: None,
-                checked: Instant::now(),
-            },
+            clipboard: Clipboard::new(),
+            ctrl: false,
+            hold_v: false,
+            picked: channel(),
             #[cfg(windows)]
             keys,
             #[cfg(not(windows))]
@@ -162,13 +145,15 @@ impl App {
         let mut close = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if tab_button(ui, "Inicio", None, self.current.is_none()).0 {
+            if tool(ui, ico::HOME, "Inicio", self.current.is_none()).clicked() {
                 self.current = None;
             }
+            // Con muchas pestañas se estrechan antes que salirse de la ventana.
+            let n = self.tabs.len() as f32;
+            let width = ((ui.available_width() - 40.0) / n.max(1.0) - 4.0).clamp(60.0, 220.0);
             for i in 0..self.tabs.len() {
                 let t = &self.tabs[i];
-                let (sel, x) =
-                    tab_button(ui, &t.conn.title(), Some(t.color()), self.current == Some(i));
+                let (sel, x) = tab_button(ui, &t.conn.title(), t.color(), self.current == Some(i), width);
                 if sel {
                     self.current = Some(i);
                 }
@@ -176,62 +161,137 @@ impl App {
                     close = Some(i);
                 }
             }
+            if !self.tabs.is_empty() && tool(ui, ico::PLUS, "Otra conexión", false).clicked() {
+                self.current = None;
+            }
         });
         if let Some(i) = close {
             self.close(ui.ctx(), i);
         }
     }
+
+    fn key(&mut self, i: usize, down: bool, sym: u32) {
+        if matches!(sym, sym::CTRL_L | sym::CTRL_R) {
+            self.ctrl = down;
+        }
+        let letter = char::from_u32(sym).map(|c| c.to_ascii_lowercase());
+        if letter == Some('v') {
+            if self.hold_v {
+                self.hold_v = down;
+                return;
+            }
+            if down && self.ctrl && self.paste(i) {
+                self.hold_v = true;
+                return;
+            }
+        }
+        if down && self.ctrl && matches!(letter, Some('c' | 'x')) {
+            self.clipboard.copied_remotely();
+        }
+        self.tabs[i].key(down, sym);
+    }
+
+    /// Ctrl+V en el equipo remoto. `true` si eran archivos y ya van de camino.
+    fn paste(&mut self, i: usize) -> bool {
+        let t = &mut self.tabs[i];
+        if !t.conn.clipboard {
+            return false;
+        }
+        let (files, text) = self.clipboard.files_to_paste();
+        if let Some(text) = text {
+            t.session.cut_text(text);
+        }
+        if files.is_empty() {
+            return false;
+        }
+        if !t.can_send_files() {
+            t.toasts.error("Este servidor VNC no permite pegar archivos. Se puede con TightVNC y UltraVNC para Windows.");
+            return false;
+        }
+        t.upload_files(files);
+        true
+    }
+
+    fn asked(&mut self, i: usize, ask: Ask, _frame: &eframe::Frame) {
+        let t = &mut self.tabs[i];
+        if ask == Ask::Paste {
+            let files = self.clipboard.files();
+            if files.is_empty() {
+                t.toasts.error("No hay archivos copiados en este equipo");
+            } else {
+                t.upload_files(files);
+            }
+        }
+        #[cfg(windows)]
+        if ask != Ask::Paste {
+            let (tx, id, to) = (self.picked.0.clone(), t.conn.id.clone(), t.target_folder());
+            let dialog = rfd::FileDialog::new().set_parent(_frame);
+            // En otro hilo: la imagen remota sigue viva con el cuadro abierto.
+            std::thread::spawn(move || {
+                let picked = match ask {
+                    Ask::Paste => None,
+                    Ask::PickFiles => dialog.pick_files().map(|f| Picked::Upload(f, to)),
+                    Ask::PickFolder => dialog.pick_folders().map(|f| Picked::Upload(f, to)),
+                    Ask::DownloadTo(items) => dialog.pick_folder().map(|d| Picked::Download(items, d)),
+                };
+                if let Some(p) = picked {
+                    let _ = tx.send((id, p));
+                }
+            });
+        }
+    }
+
+    /// Archivos arrastrados sobre la ventana.
+    fn drops(&mut self, ctx: &egui::Context, i: usize) {
+        let t = &mut self.tabs[i];
+        let dropped: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect());
+        let ok = t.can_send_files();
+        if !dropped.is_empty() {
+            if ok {
+                t.upload_files(dropped);
+            } else {
+                t.toasts.error("Ahora no se pueden enviar archivos a este equipo");
+            }
+        } else if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let text = if ok {
+                format!("Suelta para copiar a {}", files::destination(t.target_folder().as_deref()))
+            } else {
+                "Este equipo no admite archivos ahora mismo".into()
+            };
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("soltar")));
+            let r = ctx.content_rect();
+            p.rect_filled(r, 0.0, Color32::from_black_alpha(170));
+            let color = if ok { ACCENT } else { MUTED };
+            p.text(r.center() - Vec2::new(0.0, 26.0), egui::Align2::CENTER_CENTER, ico::UPLOAD, icon_font(44.0), color);
+            p.text(r.center() + Vec2::new(0.0, 20.0), egui::Align2::CENTER_CENTER, text, bold(17.0), Color32::WHITE);
+        }
+    }
 }
 
 /// Devuelve (elegida, cerrar).
-fn tab_button(ui: &mut egui::Ui, text: &str, dot: Option<Color32>, on: bool) -> (bool, bool) {
-    let mut cross = egui::Rect::NOTHING;
-    let frame = egui::Frame::new()
-        .fill(if on { CARD } else { PANEL })
-        .corner_radius(CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 })
-        .inner_margin(egui::Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if let Some(c) = dot {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.0, c);
-            }
-            let short: String = if text.chars().count() > 26 {
-                text.chars().take(25).chain(['…']).collect()
-            } else {
-                text.into()
-            };
-            let label = RichText::new(short).color(if on { Color32::WHITE } else { MUTED });
-            ui.add(egui::Label::new(label).selectable(false));
-            if dot.is_some() {
-                let x = egui::Label::new(RichText::new("×").color(MUTED)).selectable(false);
-                cross = ui.add(x).rect.expand(5.0);
-            }
-        });
-    let r = frame.response.interact(egui::Sense::click());
+fn tab_button(ui: &mut egui::Ui, text: &str, dot: Color32, on: bool, width: f32) -> (bool, bool) {
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, text));
+    let cross = egui::Rect::from_center_size(rect.right_center() - Vec2::new(17.0, 0.0), Vec2::splat(22.0));
+    let over_cross = r.hover_pos().is_some_and(|p| cross.contains(p));
+    let p = ui.painter();
+    if on || r.hovered() {
+        p.rect_filled(rect, 9.0, if on { CARD } else { PANEL });
+    }
+    p.circle_filled(rect.left_center() + Vec2::new(14.0, 0.0), 4.0, dot);
+    let color = if on { Color32::WHITE } else { MUTED };
+    let g = line(p, text, egui::FontId::proportional(13.5), color, width - 58.0);
+    p.galley(egui::pos2(rect.min.x + 26.0, rect.center().y - g.size().y / 2.0), g, color);
+    if over_cross {
+        p.rect_filled(cross, 6.0, HOVER);
+    }
+    let c = if over_cross { Color32::WHITE } else { MUTED };
+    p.text(cross.center(), egui::Align2::CENTER_CENTER, ico::CLOSE, icon_font(13.0), c);
     let on_cross = r.interact_pointer_pos().is_some_and(|p| cross.contains(p));
-    let close = dot.is_some() && (r.middle_clicked() || (r.clicked() && on_cross));
+    let close = r.middle_clicked() || (r.clicked() && on_cross);
+    let r = r.on_hover_text(if over_cross { "Desconectar" } else { text });
     (r.clicked() && !close, close)
-}
-
-fn style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.all_styles_mut(|s| {
-        s.visuals.panel_fill = BG;
-        s.visuals.window_fill = PANEL;
-        s.visuals.extreme_bg_color = Color32::from_rgb(17, 19, 23);
-        s.visuals.selection.bg_fill = ACCENT;
-        s.visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        s.spacing.button_padding = Vec2::new(10.0, 5.0);
-        s.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        for f in s.text_styles.values_mut() {
-            f.size *= 1.1;
-        }
-    });
-}
-
-pub fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(ACCENT)
 }
 
 impl eframe::App for App {
@@ -242,7 +302,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let focused = ctx.input(|i| i.focused);
         let before = self.keyboard_target();
@@ -257,7 +317,7 @@ impl eframe::App for App {
                 KeyEvent::ToggleFullscreen => self.set_fullscreen(&ctx, !self.fullscreen),
                 KeyEvent::Key { down, sym } => {
                     if let Some(i) = self.current {
-                        self.tabs[i].key(down, sym);
+                        self.key(i, down, sym);
                     }
                 }
             }
@@ -269,7 +329,7 @@ impl eframe::App for App {
                     left: 8,
                     right: 8,
                     top: 6,
-                    bottom: 0,
+                    bottom: 6,
                 }))
                 .show_separator_line(false)
                 .show(ui, |ui| self.tab_bar(ui));
@@ -277,7 +337,7 @@ impl eframe::App for App {
         if let Some(n) = self.notice.clone() {
             egui::Panel::top("aviso").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(Color32::from_rgb(240, 190, 90), n);
+                    ui.colored_label(AMBER, n);
                     if ui.button("Entendido").clicked() {
                         self.notice = None;
                     }
@@ -307,6 +367,19 @@ impl eframe::App for App {
                 if r.toggle_fullscreen {
                     self.set_fullscreen(&ctx, !self.fullscreen);
                 }
+                if !r.copied.is_empty() {
+                    let ok = self.clipboard.set_files(r.copied);
+                    let t = &mut self.tabs[i].toasts;
+                    if ok {
+                        t.info("Copiado. Ya puedes pegarlo en este equipo con Ctrl+V.");
+                    } else {
+                        t.error("No se pudo usar el portapapeles de este equipo");
+                    }
+                }
+                if let Some(a) = r.ask {
+                    self.asked(i, a, frame);
+                }
+                self.drops(&ctx, i);
                 if r.close {
                     self.close(&ctx, i);
                 }
@@ -344,6 +417,19 @@ impl eframe::App for App {
             target.is_none_or(|i| self.tabs[i].conn.grab_keys),
         );
 
+        if target.is_none() {
+            (self.ctrl, self.hold_v) = (false, false);
+        }
+        while let Ok((id, p)) = self.picked.1.try_recv() {
+            let Some(t) = self.tabs.iter().find(|t| t.conn.id == id) else { continue };
+            match p {
+                Picked::Upload(f, to) => t.session.files.upload(f, to),
+                Picked::Download(items, d) => {
+                    t.session.files.download(items, crate::files::Dest::Folder(d))
+                }
+            }
+        }
+
         for i in 0..self.tabs.len() {
             let t = &self.tabs[i];
             if let Some(text) = t.session.take_clipboard()
@@ -356,7 +442,7 @@ impl eframe::App for App {
             if self.tabs[i].conn.clipboard
                 && let Some(text) = self.clipboard.poll()
             {
-                self.tabs[i].session.send(crate::rfb::conn::Out::CutText(text));
+                self.tabs[i].session.cut_text(text);
             }
             ctx.request_repaint_after(Duration::from_millis(500));
         }

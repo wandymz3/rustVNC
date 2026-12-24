@@ -30,6 +30,26 @@ impl Quality {
     }
 }
 
+/// Qué parte del escritorio remoto se ve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Screen {
+    #[default]
+    All,
+    /// Monitor, contando desde 0.
+    One(u8),
+    /// Marcada a mano: x, y, ancho y alto en píxeles remotos.
+    Zone(u16, u16, u16, u16),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Zoom {
+    /// Todo dentro de la ventana.
+    #[default]
+    Fit,
+    Width,
+    Percent(u16),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Connection {
@@ -42,7 +62,10 @@ pub struct Connection {
     pub quality: Quality,
     pub view_only: bool,
     pub auto_reconnect: bool,
-    pub fit: bool,
+    pub zoom: Zoom,
+    pub screen: Screen,
+    /// División a mano del escritorio en columnas y filas.
+    pub split: Option<(u8, u8)>,
     pub clipboard: bool,
     /// Enviar también Win, Alt+Tab, etc. al equipo remoto.
     pub grab_keys: bool,
@@ -59,7 +82,9 @@ impl Default for Connection {
             quality: Quality::High,
             view_only: false,
             auto_reconnect: true,
-            fit: true,
+            zoom: Zoom::Fit,
+            screen: Screen::All,
+            split: None,
             clipboard: true,
             grab_keys: true,
         }
