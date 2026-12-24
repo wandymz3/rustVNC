@@ -50,6 +50,8 @@ pub struct Caps {
     pub ultra_block: usize,
     /// Monitores que UltraVNC puede mostrar por separado.
     pub monitors: u8,
+    /// Si el teclado y el ratón del propio equipo funcionan, cuando UltraVNC lo dice.
+    pub local_input: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +70,10 @@ impl Caps {
             return Some(FileProtocol::Tight);
         }
         self.ultra.map(|v| FileProtocol::Ultra { unicode: v >= 4, block: self.ultra_block })
+    }
+    /// Se puede bloquear el teclado y el ratón de quien está ante el equipo.
+    pub fn can_block_input(&self) -> bool {
+        self.ultra.is_some() || self.monitors > 0
     }
     pub fn utf8_clipboard(&self) -> bool {
         [tight::CUT_TEXT_UTF8, tight::ENABLE_CUT_TEXT_UTF8].iter().all(|c| self.tight.contains(c))

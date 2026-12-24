@@ -42,6 +42,8 @@ pub enum Out {
     CutTextUtf8(String),
     /// Muestra un monitor de UltraVNC (0 = el primero) o todos.
     Monitor { index: Option<u8>, count: u8 },
+    /// Bloquea o devuelve el teclado y el ratón locales (UltraVNC).
+    BlockInput(bool),
     /// Mensaje ya codificado (archivos). Cuenta para el control de flujo.
     Raw(Vec<u8>),
     /// Calidad JPEG (`None` = sin pérdida) y si el cursor lo dibuja el visor.
@@ -80,11 +82,12 @@ fn encode(m: &Out, b: &mut Vec<u8>) {
             b.extend([254, count.saturating_sub(1), 0, 0]);
             b.extend([10, 0, 0, 0, 0, 0]);
         }
+        Out::BlockInput(on) => b.extend([9, *on as u8, 0, 0]),
         Out::Raw(d) => b.extend(d),
         Out::Encodings { quality, local_cursor } => {
             let mut e = vec![enc::COPY_RECT, enc::TIGHT, enc::ZRLE, enc::HEXTILE, enc::RAW];
             e.extend([enc::DESKTOP_SIZE, enc::EXT_DESKTOP_SIZE, enc::LAST_RECT]);
-            e.extend([enc::ULTRA_FILES, enc::ULTRA_MONITORS]);
+            e.extend([enc::ULTRA_STATE, enc::ULTRA_FILES, enc::ULTRA_MONITORS]);
             if *local_cursor {
                 e.push(enc::CURSOR);
             }
@@ -471,6 +474,15 @@ fn read_loop<R: Read>(
                 r.skip(3)?;
                 let n = r.i32()?;
                 r.skip(n.max(0) as u64)?;
+            }
+            // UltraVNC: cambio de estado; el 1 es la entrada local.
+            0xAD => {
+                r.skip(3)?;
+                let (state, value) = (r.u32()?, r.u32()?);
+                if state == 1 {
+                    caps.local_input = Some(value != 0);
+                    ev.caps(caps.clone());
+                }
             }
             0xFC => {
                 let [a, b, c] = r.array()?;

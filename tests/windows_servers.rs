@@ -1,7 +1,9 @@
 //! Contra TightVNC y UltraVNC de verdad, en Windows. Los prepara
 //! `.github/workflows/windows.yml`; aquí se indica el puerto.
 #![cfg(windows)]
+use rustvnc::active_folder::{Probe, TICK};
 use rustvnc::files::{Dest, Event};
+use rustvnc::rfb::conn::Out;
 use rustvnc::rfb::ext::FileProtocol;
 use rustvnc::session::{Config, Policy, Session, State};
 use std::fs;
@@ -121,6 +123,43 @@ fn exercise(port: u16, tight: bool) {
         s.cut_text("portapapeles ñ".into());
     }
     assert_eq!(got.unwrap(), "portapapeles ñ");
+
+    // Carpeta abierta en el Explorador del equipo remoto.
+    let ask = |what: &str, open: &str| {
+        std::process::Command::new("explorer.exe").arg(open).spawn().unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        s.take_clipboard();
+        let mut p = Probe::start(&s);
+        let t = Instant::now();
+        let mut texts = vec![];
+        let r = loop {
+            let c = s.take_clipboard();
+            texts.extend(c.clone());
+            if let Some(r) = p.poll(&s, c) {
+                break r;
+            }
+            std::thread::sleep(TICK);
+        };
+        println!("explorador {what}: {r:?} en {:?}; {texts:?}", t.elapsed());
+        r
+    };
+    let open = long.trim_start_matches(r"\\?\");
+    let want = Some(remote.to_lowercase());
+    let got = [ask("carpeta", open), ask("otra vez", open)];
+    ask("documentos", "shell:Personal");
+    ask("escritorio", "shell:Desktop");
+    ask("descargas", "shell:Downloads");
+    ask("equipo", "shell:MyComputerFolder");
+    assert!(got.iter().all(|g| g.as_ref().map(|g| g.to_lowercase()) == want), "{got:?} {want:?}");
+
+    if !tight {
+        assert!(s.caps().can_block_input());
+        for on in [true, false] {
+            s.send(Out::BlockInput(on));
+            wait("bloqueo", &s, || (s.caps().local_input == Some(!on)).then_some(()));
+        }
+        println!("bloqueo de entrada: bien");
+    }
 
     // El sondeo de vida no debe confundir un escritorio quieto con un corte.
     std::thread::sleep(Duration::from_secs(20));

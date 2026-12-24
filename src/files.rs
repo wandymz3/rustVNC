@@ -418,25 +418,57 @@ impl Worker {
     }
 
     fn desktop(&self, p: FileProtocol) -> Option<String> {
-        if let FileProtocol::Ultra { unicode, .. } = p {
-            let (path, _) = self.ultra_list("[ Desktop ]", unicode).ok()?;
-            return Some(format!("/{}", path.trim_end_matches('\\').replace('\\', "/")));
-        }
-        // TightVNC no lo dice: se busca el perfil usado más recientemente.
-        let skip = ["public", "default", "default user", "all users"];
-        let mut users = self.list(p, "/C:/Users").ok()?;
-        users.retain(|u| u.dir && !skip.contains(&u.name.to_lowercase().as_str()));
-        users.sort_by_key(|u| std::cmp::Reverse(u.modified));
-        for u in users {
-            let home = join("/C:/Users", &u.name);
-            for d in ["OneDrive/Desktop", "OneDrive/Escritorio", "Desktop"] {
-                let path = join(&home, d);
-                if self.list(p, &path).is_ok() {
-                    return Some(path);
-                }
+        if let FileProtocol::Ultra { unicode, .. } = p
+            && let Ok((path, _)) = self.ultra_list("[ Desktop ]", unicode)
+        {
+            let path = format!("/{}", path.trim_end_matches('\\').replace('\\', "/"));
+            // Como servicio puede contestar con el escritorio del sistema.
+            let low = path.to_lowercase();
+            if low.contains("/users/") && !low.contains("/public/") {
+                return Some(path);
             }
         }
-        None
+        // Hay que buscarlo: primero, de quién es la sesión en uso.
+        let home = self.active_home(p)?;
+        let mut places = vec![join(&home, "Desktop")];
+        for e in self.list(p, &home).ok()? {
+            if e.dir && e.name.starts_with("OneDrive") {
+                let cloud = join(&home, &e.name);
+                places.extend(["Desktop", "Escritorio"].map(|d| join(&cloud, d)));
+            }
+        }
+        // Con OneDrive suele quedar el escritorio antiguo, ya sin uso.
+        places
+            .into_iter()
+            .filter_map(|d| {
+                let used = self.list(p, &d).ok()?.iter().map(|e| e.modified).max().unwrap_or(0);
+                Some((used, d))
+            })
+            .max_by_key(|d| d.0)
+            .map(|d| d.1)
+    }
+
+    /// Carpeta del usuario cuya sesión está en marcha: Windows toca sin parar
+    /// los datos de programa de quien la usa. La fecha de la propia carpeta del
+    /// usuario no sirve, porque casi nunca cambia.
+    fn active_home(&self, p: FileProtocol) -> Option<String> {
+        let skip = ["public", "default", "default user", "all users", "defaultapppool"];
+        let mut users = self.list(p, "/C:/Users").ok()?;
+        users.retain(|u| u.dir && !skip.contains(&u.name.to_lowercase().as_str()));
+        users
+            .into_iter()
+            .map(|u| {
+                let home = join("/C:/Users", &u.name);
+                let used = ["AppData/Local", "AppData/Local/Microsoft/Windows", "AppData/Roaming/Microsoft/Windows"]
+                    .iter()
+                    .filter_map(|d| self.list(p, &join(&home, d)).ok())
+                    .flatten()
+                    .map(|e| e.modified)
+                    .max();
+                (used.unwrap_or(0), u.modified, home)
+            })
+            .max()
+            .map(|u| u.2)
     }
 
     fn ultra_command(&self, cmd: u16, text: &str, unicode: bool, err: &str) -> Res<()> {

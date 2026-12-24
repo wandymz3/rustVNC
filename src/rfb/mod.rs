@@ -86,6 +86,7 @@ pub mod enc {
     pub const CURSOR: i32 = -239;
     pub const EXT_DESKTOP_SIZE: i32 = -308;
     /// UltraVNC: pide que anuncie su transferencia de archivos y sus monitores.
+    pub const ULTRA_STATE: i32 = 0xFFFF_8000u32 as i32;
     pub const ULTRA_FILES: i32 = 0xFFFF_8002u32 as i32;
     pub const ULTRA_MONITORS: i32 = 0xFFFF_8005u32 as i32;
     /// Base de los niveles de calidad JPEG 0..=9 de Tight.
