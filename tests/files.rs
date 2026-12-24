@@ -404,6 +404,10 @@ fn exercise(name: &str, server: fn(PathBuf, TcpListener)) {
         s.files.open(None);
         let path = wait("escritorio", || Some(s.files.status()).filter(|s| !s.loading)).path;
         assert_eq!(path, "/C:/Users/ana/OneDrive/Escritorio");
+        put("ana/Documents/carta.txt");
+        s.files.upload(vec![local.join("nota.txt")], Some("~/Documents".into()));
+        assert!(matches!(event(&s), Event::Ok(_)));
+        assert!(remote.join("Users/ana/Documents/nota.txt").exists());
     }
     drop(s);
     h.join().unwrap();

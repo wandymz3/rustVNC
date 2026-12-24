@@ -14,6 +14,16 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Carpetas que Windows enseña traducidas y sin ruta: nombre en disco y en español.
+pub const KNOWN: [(&str, &str); 6] = [
+    ("Desktop", "Escritorio"),
+    ("Documents", "Documentos"),
+    ("Downloads", "Descargas"),
+    ("Pictures", "Imágenes"),
+    ("Music", "Música"),
+    ("Videos", "Vídeos"),
+];
+
 const REPLY: Duration = Duration::from_secs(30);
 const MAX_DEPTH: usize = 40;
 
@@ -37,7 +47,8 @@ enum Job {
     Mkdir(String),
     Rename(String, String),
     Delete(Vec<(String, bool)>),
-    /// `None`: el escritorio remoto.
+    /// `None`: el escritorio remoto. `~/Documents`: esa carpeta del usuario en
+    /// sesión, con un nombre de [`KNOWN`].
     Upload(Vec<PathBuf>, Option<String>),
     Download(Vec<(String, bool)>, Dest),
 }
@@ -255,6 +266,11 @@ impl Worker {
             }
             Job::Upload(local, dir) => {
                 let dir = match dir {
+                    Some(d) if d.starts_with("~/") => match &d[2..] {
+                        "Desktop" => self.desktop(p),
+                        name => self.known(p, name),
+                    }
+                    .ok_or("No encuentro esa carpeta en el equipo remoto. Ábrela en el panel Archivos y pega allí.")?,
                     Some(d) => d,
                     None => self.desktop(p).ok_or(
                         "No encuentro el escritorio remoto. Abre Archivos y pega en la carpeta que quieras.",
@@ -428,16 +444,21 @@ impl Worker {
                 return Some(path);
             }
         }
-        // Hay que buscarlo: primero, de quién es la sesión en uso.
+        self.known(p, "Desktop")
+    }
+
+    /// Escritorio, Documentos… del usuario en sesión, por su nombre en disco.
+    fn known(&self, p: FileProtocol, name: &str) -> Option<String> {
         let home = self.active_home(p)?;
-        let mut places = vec![join(&home, "Desktop")];
+        let mut places = vec![join(&home, name)];
+        let translated = KNOWN.iter().find(|k| k.0 == name).map_or(name, |k| k.1);
         for e in self.list(p, &home).ok()? {
             if e.dir && e.name.starts_with("OneDrive") {
                 let cloud = join(&home, &e.name);
-                places.extend(["Desktop", "Escritorio"].map(|d| join(&cloud, d)));
+                places.extend([name, translated].map(|d| join(&cloud, d)));
             }
         }
-        // Con OneDrive suele quedar el escritorio antiguo, ya sin uso.
+        // Con OneDrive suele quedar la carpeta antigua, ya sin uso.
         places
             .into_iter()
             .filter_map(|d| {

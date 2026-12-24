@@ -155,9 +155,18 @@ fn exercise(port: u16, tight: bool) {
     let open = long.trim_start_matches(r"\\?\");
     let want = Some(remote.to_lowercase());
     let got = [ask("carpeta", open), ask("otra vez", open)];
-    ask("documentos", "shell:Personal");
-    ask("escritorio", "shell:Desktop");
-    ask("descargas", "shell:Downloads");
+    for (name, open) in
+        [("Documents", "shell:Personal"), ("Desktop", "shell:Desktop"), ("Downloads", "shell:Downloads")]
+    {
+        let dir = ask(name, open);
+        assert_eq!(dir, Some(format!("~/{name}")));
+        let file = format!("rustvnc-{port}.txt");
+        fs::write(src.join(&file), "x").unwrap();
+        s.files.upload(vec![src.join(&file)], dir);
+        println!("{:?}", ok(&s, "pegar"));
+        let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap());
+        fs::remove_file(home.join(name).join(&file)).unwrap();
+    }
     ask("equipo", "shell:MyComputerFolder");
     ask("nada abierto", "");
     assert!(got.iter().all(|g| g.as_ref().map(|g| g.to_lowercase()) == want), "{got:?} {want:?}");

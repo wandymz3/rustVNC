@@ -1,6 +1,6 @@
 //! Panel lateral con los archivos del equipo remoto.
 use super::theme::{self, *};
-use crate::files::{Conflict, Dest, Files, Status, civil, file_name, join, parent, pretty};
+use crate::files::{KNOWN, Conflict, Dest, Files, Status, civil, file_name, join, parent, pretty};
 use crate::rfb::ext::Entry;
 use eframe::egui::{self, Color32, FontId, Key, RichText, Sense, Vec2};
 use std::collections::HashSet;
@@ -535,7 +535,13 @@ fn date(ms: u64) -> String {
 
 /// Texto para avisar de adónde va una subida.
 pub fn destination(path: Option<&str>) -> String {
-    path.map_or_else(|| "al escritorio remoto".into(), |p| format!("a {}", pretty(p)))
+    match path.map(|p| (p, p.strip_prefix("~/"))) {
+        None | Some((_, Some("Desktop"))) => "al escritorio remoto".into(),
+        Some((_, Some(name))) => {
+            format!("a {}", KNOWN.iter().find(|k| k.0 == name).map_or(name, |k| k.1))
+        }
+        Some((p, None)) => format!("a {}", pretty(p)),
+    }
 }
 
 #[cfg(test)]

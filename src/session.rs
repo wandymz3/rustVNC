@@ -71,6 +71,7 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     name: Mutex<String>,
     clip: Mutex<Option<String>>,
+    last_clip: Mutex<Option<String>>,
     out: Mutex<Option<Sender<Out>>>,
     sock: Mutex<Option<TcpStream>>,
     view: Mutex<(Option<u8>, bool)>,
@@ -124,6 +125,7 @@ impl Events for Conn<'_> {
         (self.sh.wake)();
     }
     fn cut_text(&self, text: String) {
+        *self.sh.last_clip.lock().unwrap() = Some(text.clone());
         *self.sh.clip.lock().unwrap() = Some(text);
         (self.sh.wake)();
     }
@@ -159,6 +161,7 @@ impl Session {
             state: Mutex::new(State::Connecting { attempt: 1, last_error: None }),
             name: Mutex::default(),
             clip: Mutex::default(),
+            last_clip: Mutex::default(),
             out: Mutex::default(),
             sock: Mutex::default(),
             view: Mutex::new((c.quality, c.view_only)),
@@ -197,6 +200,10 @@ impl Session {
     }
     pub fn take_clipboard(&self) -> Option<String> {
         self.sh.clip.lock().unwrap().take()
+    }
+    /// El último texto que envió el servidor, se haya recogido o no.
+    pub fn last_remote_text(&self) -> Option<String> {
+        self.sh.last_clip.lock().unwrap().clone()
     }
     /// Se descarta sin más si no hay conexión: reenviar teclas o clics
     /// antiguos a un equipo recién arrancado sería peligroso.
