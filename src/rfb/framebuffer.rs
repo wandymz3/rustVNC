@@ -23,6 +23,8 @@ pub struct Framebuffer {
     /// Cambia cada vez que cambia el tamaño.
     pub generation: u64,
     dirty: Vec<Rect>,
+    /// Monitores remotos, si el servidor los describe.
+    pub screens: Vec<Rect>,
     pub cursor: Option<Cursor>,
     pub cursor_generation: u64,
 }
@@ -40,6 +42,7 @@ impl Framebuffer {
             self.data.chunks_exact_mut(4).for_each(|p| p[3] = 255);
             self.generation += 1;
             self.dirty.clear();
+            self.screens.clear();
         }
         Ok(())
     }

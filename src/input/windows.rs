@@ -149,7 +149,7 @@ fn handle(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
         h.down.push((id, sym));
         let _ = h.tx.send(KeyEvent::Key { down: true, sym });
     } else {
-        let syms: Vec<u32> = match characters(k, shift, h.altgr, !ctrl && CAPS.load(Relaxed)) {
+        let syms: Vec<u32> = match characters(k, shift, h.altgr, !ctrl && CAPS.load(Relaxed), layout()) {
             Typed::Dead(d) => match h.dead.replace(d) {
                 // Dos muertas seguidas: sale la primera tal cual.
                 Some(before) => vec![from_char(before)],
@@ -174,6 +174,13 @@ fn handle(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
     grab || !is_mod
 }
 
+/// Distribución de teclado de la ventana activa.
+fn layout() -> HKL {
+    // SAFETY: consultas sin punteros de salida.
+    unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut())) }
+}
+
+#[derive(Debug, PartialEq)]
 enum Typed {
     Text(String),
     Dead(char),
@@ -181,7 +188,7 @@ enum Typed {
 
 /// Lo que produce la tecla con la distribución activa. No toca el estado de
 /// teclas muertas de Windows; la composición la hace `compose`.
-fn characters(k: &KBDLLHOOKSTRUCT, shift: bool, altgr: bool, caps: bool) -> Typed {
+fn characters(k: &KBDLLHOOKSTRUCT, shift: bool, altgr: bool, caps: bool, layout: HKL) -> Typed {
     let mut st = [0u8; 256];
     let mut set = |vk: u16| st[vk as usize] = 0x80;
     if shift {
@@ -200,12 +207,10 @@ fn characters(k: &KBDLLHOOKSTRUCT, shift: bool, altgr: bool, caps: bool) -> Type
     let mut buf = [0u16; 8];
     // SAFETY: búferes del tamaño que se declara.
     let n = unsafe {
-        let tid = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
-        let layout = GetKeyboardLayout(tid);
         ToUnicodeEx(k.vkCode, k.scanCode, st.as_ptr(), buf.as_mut_ptr(), 8, NO_STATE, layout)
     };
     if n == 0 && altgr {
-        return characters(k, shift, false, caps);
+        return characters(k, shift, false, caps, layout);
     }
     if n < 0 {
         return match char::from_u32(buf[0] as u32) {
@@ -255,4 +260,34 @@ fn named(vk: u16, ext: bool) -> Option<u32> {
         VK_F1..=VK_F24 => sym::F1 + (vk - VK_F1) as u32,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spanish_layout() {
+        let id: Vec<u16> = "0000040A\0".encode_utf16().collect();
+        // SAFETY: cadena terminada en cero.
+        let es = unsafe { LoadKeyboardLayoutW(id.as_ptr(), KLF_NOTELLSHELL) };
+        assert!(!es.is_null());
+        let press = |vk: u16, shift, altgr| {
+            // SAFETY: consulta sin punteros.
+            let scan = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, es) };
+            let k = KBDLLHOOKSTRUCT { vkCode: vk as u32, scanCode: scan, flags: 0, time: 0, dwExtraInfo: 0 };
+            characters(&k, shift, altgr, false, es)
+        };
+        let text = |s: &str| Typed::Text(s.into());
+        assert_eq!(press(VK_OEM_3, false, false), text("ñ"));
+        assert_eq!(press(VK_OEM_3, true, false), text("Ñ"));
+        assert_eq!(press(b'2' as u16, false, true), text("@"));
+        assert_eq!(press(b'E' as u16, false, true), text("€"));
+        assert_eq!(press(VK_OEM_7, false, false), Typed::Dead('´'));
+        // La tecla muerta no debe quedarse guardada dentro de Windows.
+        assert_eq!(press(b'A' as u16, false, false), text("a"));
+        assert_eq!(press(VK_OEM_7, true, false), Typed::Dead('¨'));
+        assert_eq!(press(VK_OEM_1, false, false), Typed::Dead('`'));
+        assert_eq!(press(b'A' as u16, true, false), text("A"));
+    }
 }

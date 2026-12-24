@@ -1,6 +1,7 @@
 //! Una conexión viva: hilo lector (el que llama a `run`) e hilo escritor,
 //! que además vigila que el otro extremo siga ahí.
 use super::decode::{self, Decoder};
+use super::ext::{self, Caps, FileMsg, tight, ultra};
 use super::framebuffer::Framebuffer;
 use super::handshake::handshake;
 use super::wire::Wire;
@@ -8,7 +9,7 @@ use super::{Rect, Result, VncError, enc, proto};
 use socket2::{SockRef, TcpKeepalive};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,6 +38,12 @@ pub enum Out {
     Pointer { x: u16, y: u16, buttons: u8 },
     Key { down: bool, sym: u32 },
     CutText(String),
+    /// Texto para TightVNC con su portapapeles Unicode activado.
+    CutTextUtf8(String),
+    /// Muestra un monitor de UltraVNC (0 = el primero) o todos.
+    Monitor { index: Option<u8>, count: u8 },
+    /// Mensaje ya codificado (archivos). Cuenta para el control de flujo.
+    Raw(Vec<u8>),
     /// Calidad JPEG (`None` = sin pérdida) y si el cursor lo dibuja el visor.
     Encodings { quality: Option<u8>, local_cursor: bool },
     Update { incremental: bool, w: u16, h: u16 },
@@ -64,9 +71,20 @@ fn encode(m: &Out, b: &mut Vec<u8>) {
             b.extend((t.len() as u32).to_be_bytes());
             b.extend(t);
         }
+        Out::CutTextUtf8(t) => {
+            b.extend(ext::tight_msg(tight::CUT_TEXT_UTF8, &[&ext::utf8(t)]));
+        }
+        Out::Monitor { index: Some(i), .. } => b.extend([254, *i, 0, 0]),
+        // UltraVNC no tiene orden para «todos»: se llega avanzando desde el último.
+        Out::Monitor { index: None, count } => {
+            b.extend([254, count.saturating_sub(1), 0, 0]);
+            b.extend([10, 0, 0, 0, 0, 0]);
+        }
+        Out::Raw(d) => b.extend(d),
         Out::Encodings { quality, local_cursor } => {
             let mut e = vec![enc::COPY_RECT, enc::TIGHT, enc::ZRLE, enc::HEXTILE, enc::RAW];
             e.extend([enc::DESKTOP_SIZE, enc::EXT_DESKTOP_SIZE, enc::LAST_RECT]);
+            e.extend([enc::ULTRA_FILES, enc::ULTRA_MONITORS]);
             if *local_cursor {
                 e.push(enc::CURSOR);
             }
@@ -173,6 +191,8 @@ pub trait Events: Sync {
     fn connected(&self, name: &str);
     fn updated(&self);
     fn cut_text(&self, text: String);
+    fn caps(&self, caps: Caps);
+    fn file(&self, msg: FileMsg);
     fn bell(&self) {}
     fn stopped(&self) -> bool;
     /// Entrega el socket para poder cortarlo desde otro hilo.
@@ -205,6 +225,8 @@ pub struct Params<'a> {
     pub password: Option<&'a str>,
     pub timing: Timing,
     pub initial: Out,
+    /// Bytes de archivos entregados y aún sin escribir en la red.
+    pub pending: &'a AtomicUsize,
 }
 
 /// Conecta y atiende la sesión hasta que se corta. Nunca devuelve `Ok`.
@@ -222,6 +244,7 @@ pub fn run(
         .with_interval(Duration::from_secs(2));
     let _ = SockRef::from(&sock).set_tcp_keepalive(&ka);
     sock.set_write_timeout(Some(p.timing.dead_after))?;
+    let _ = SockRef::from(&sock).set_send_buffer_size(256 * 1024);
     ev.socket(sock.try_clone()?);
     if ev.stopped() {
         return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
@@ -253,16 +276,22 @@ pub fn run(
     encode(&update(false, init.width, init.height), &mut hello);
     // La primera petición, no incremental, sirve ya de primer sondeo.
     life.probing.store(true, Relaxed);
+    let caps = Caps { tight: init.tight, ultra_block: 8192, ..Default::default() };
+    if caps.utf8_clipboard() {
+        hello.extend(ext::tight_msg(tight::ENABLE_CUT_TEXT_UTF8, &[]));
+    }
     w.write_all(&hello)?;
+    p.pending.store(0, Relaxed);
+    ev.caps(caps.clone());
     ev.connected(&init.name);
 
     std::thread::scope(|s| {
         s.spawn(|| {
-            writer(w, rx, &life, p.timing);
+            writer(w, rx, &life, p.timing, p.pending);
             life.closed.store(true, Relaxed);
             let _ = sock.shutdown(Shutdown::Both);
         });
-        let e = read_loop(&mut r, fb, ev, tx).err();
+        let e = read_loop(&mut r, fb, ev, tx, caps).err();
         let _ = tx.send(Out::Close);
         let _ = sock.shutdown(Shutdown::Both);
         match e {
@@ -279,10 +308,12 @@ fn update(incremental: bool, w: usize, h: usize) -> Out {
     Out::Update { incremental, w: w as u16, h: h as u16 }
 }
 
-fn writer(mut w: TcpStream, rx: Receiver<Out>, life: &Life, t: Timing) {
+fn writer(mut w: TcpStream, rx: Receiver<Out>, life: &Life, t: Timing, pending: &AtomicUsize) {
     let tick = (t.probe_after / 4).min(Duration::from_millis(500));
     let mut probed_at = 0;
+    let mut raw_until = 0;
     let mut buf = vec![];
+    let raw = |m: &Out| if let Out::Raw(d) = m { d.len() } else { 0 };
     loop {
         let mut batch = vec![];
         match rx.recv_timeout(tick) {
@@ -290,7 +321,13 @@ fn writer(mut w: TcpStream, rx: Receiver<Out>, life: &Life, t: Timing) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        batch.extend(rx.try_iter());
+        // Lotes cortos: un archivo grande no debe retrasar teclado ni ratón.
+        while batch.iter().map(raw).sum::<usize>() < 128 * 1024 {
+            match rx.try_recv() {
+                Ok(m) => batch.push(m),
+                Err(_) => break,
+            }
+        }
         buf.clear();
         for (i, m) in batch.iter().enumerate() {
             if *m == Out::Close {
@@ -308,7 +345,9 @@ fn writer(mut w: TcpStream, rx: Receiver<Out>, life: &Life, t: Timing) {
         let (now, last) = (life.now(), life.last_rx.load(Relaxed));
         if life.probing.load(Relaxed) {
             let waited = now.saturating_sub(last.max(probed_at));
-            if life.answers.load(Relaxed) && waited > t.dead_after.as_millis() as u64 {
+            // Subiendo un archivo, el sondeo espera su turno detrás de los datos.
+            let limit = t.dead_after.as_millis() as u64 * if now < raw_until { 4 } else { 1 };
+            if life.answers.load(Relaxed) && waited > limit {
                 life.dead.store(true, Relaxed);
                 return;
             }
@@ -322,6 +361,11 @@ fn writer(mut w: TcpStream, rx: Receiver<Out>, life: &Life, t: Timing) {
             life.dead.store(true, Relaxed);
             return;
         }
+        let sent = batch.iter().map(raw).sum::<usize>();
+        if sent > 1024 {
+            raw_until = life.now() + 60_000;
+        }
+        let _ = pending.fetch_update(Relaxed, Relaxed, |p| Some(p.saturating_sub(sent)));
     }
 }
 
@@ -330,6 +374,7 @@ fn read_loop<R: Read>(
     fb: &Mutex<Framebuffer>,
     ev: &dyn Events,
     tx: &Sender<Out>,
+    mut caps: Caps,
 ) -> Result<std::convert::Infallible> {
     let mut dec = Decoder::default();
     loop {
@@ -361,11 +406,23 @@ fn read_loop<R: Read>(
                             resized = true;
                         }
                         enc::EXT_DESKTOP_SIZE => {
-                            let screens = r.u8()? as u64;
-                            r.skip(3 + 16 * screens)?;
+                            let screens = r.u8()?;
+                            r.skip(3)?;
+                            let mut list = vec![];
+                            for _ in 0..screens {
+                                r.skip(4)?;
+                                let [x, y, w, h] = [r.u16()?, r.u16()?, r.u16()?, r.u16()?];
+                                r.skip(4)?;
+                                let [x, y, w, h] = [x, y, w, h].map(usize::from);
+                                list.push(Rect { x, y, w, h });
+                            }
                             // y != 0 con x == 1: rechazo a una petición nuestra.
                             if x != 1 || y == 0 {
-                                fb.lock().unwrap().resize(w, h)?;
+                                let mut f = fb.lock().unwrap();
+                                f.resize(w, h)?;
+                                list.retain(|s| s.w > 0 && s.h > 0 && f.check(*s).is_ok());
+                                list.sort_by_key(|s| (s.x, s.y));
+                                f.screens = list;
                                 resized = true;
                             }
                         }
@@ -394,6 +451,43 @@ fn read_loop<R: Read>(
                 }
                 let t = r.vec(n as usize, 1 << 22)?;
                 ev.cut_text(t.iter().map(|b| *b as char).collect());
+            }
+            7 => {
+                let m = ext::read_ultra(r)?;
+                if let FileMsg::Ultra { kind: ultra::VERSION, param, size, .. } = m {
+                    caps.ultra = Some(param);
+                    let block = size as usize;
+                    if param >= 3 && (4096..=1 << 20).contains(&block) {
+                        caps.ultra_block = block;
+                    }
+                    ev.caps(caps.clone());
+                } else {
+                    ev.file(m);
+                }
+            }
+            // Charla de UltraVNC: longitudes negativas son abrir y cerrar.
+            11 => {
+                r.skip(3)?;
+                let n = r.i32()?;
+                r.skip(n.max(0) as u64)?;
+            }
+            0xFC => {
+                let [a, b, c] = r.array()?;
+                // UltraVNC usa el mismo byte para anunciar sus monitores.
+                if b == 0 && c == 0 {
+                    caps.monitors = a;
+                    ev.caps(caps.clone());
+                    continue;
+                }
+                match u32::from_be_bytes([0xFC, a, b, c]) {
+                    tight::CUT_TEXT_UTF8 => {
+                        let n = r.u32()? as usize;
+                        let t = r.vec(n, 1 << 24)?;
+                        let t = String::from_utf8_lossy(&t);
+                        ev.cut_text(t.trim_end_matches('\0').to_owned());
+                    }
+                    code => ev.file(ext::read_tight(r, code)?),
+                }
             }
             t => return proto(format!("mensaje {t} desconocido")),
         }

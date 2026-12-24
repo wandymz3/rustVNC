@@ -1,0 +1,72 @@
+name: Windows
+on:
+  push:
+    paths: ['src/**', 'tests/**', 'Cargo.*', '.github/**']
+  workflow_dispatch:
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  probar:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        servidor: [tightvnc, ultravnc]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}
+      - name: Pruebas del programa
+        if: matrix.servidor == 'tightvnc'
+        run: cargo test
+      - name: Compilar la prueba con servidores
+        run: cargo test --test windows_servers --no-run
+      - name: Instalar TightVNC
+        if: matrix.servidor == 'tightvnc'
+        run: |
+          choco install tightvnc -y --no-progress --install-arguments='ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=0 SERVER_ADD_FIREWALL_EXCEPTION=0'
+          foreach ($r in 'HKCU:\Software\TightVNC\Server', 'HKLM:\Software\TightVNC\Server') {
+            New-Item -Force $r | Out-Null
+            New-ItemProperty -Force $r AllowLoopback -PropertyType DWord -Value 1 | Out-Null
+            New-ItemProperty -Force $r UseVncAuthentication -PropertyType DWord -Value 1 | Out-Null
+            New-ItemProperty -Force $r EnableFileTransfers -PropertyType DWord -Value 1 | Out-Null
+            New-ItemProperty -Force $r RfbPort -PropertyType DWord -Value 5900 | Out-Null
+            # «secreto1» cifrada como la guarda VNC
+            $clave = [byte[]] -split ('c5e69d805b0da097' -replace '..', '0x$& ')
+            New-ItemProperty -Force $r Password -PropertyType Binary -Value $clave | Out-Null
+          }
+          $exe = 'C:\Program Files\TightVNC\tvnserver.exe'
+          Start-Process $exe -ArgumentList '-run'
+          "RUSTVNC_RESTART=$exe" >> $env:GITHUB_ENV
+      - name: Instalar UltraVNC
+        if: matrix.servidor == 'ultravnc'
+        run: |
+          choco install ultravnc -y --no-progress
+          Get-Service uvnc_service -ErrorAction SilentlyContinue | Stop-Service -PassThru | Set-Service -StartupType Disabled
+          Get-Process winvnc -ErrorAction SilentlyContinue | Stop-Process -Force
+          $exe = (Get-ChildItem 'C:\Program Files' -Recurse -Filter winvnc.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          "exe: $exe"; (Get-Item $exe).VersionInfo.FileVersion
+          $ini = "[ultravnc]`r`npasswd=c5e69d805b0da09700`r`npasswd2=c5e69d805b0da09700`r`n[admin]`r`nFileTransferEnabled=1`r`nFTUserImpersonation=0`r`nAllowLoopback=1`r`nAuthRequired=1`r`nSocketConnect=1`r`nAutoPortSelect=0`r`nPortNumber=5900`r`nInputsEnabled=1`r`nQuerySetting=2`r`nMSLogonRequired=0`r`n"
+          foreach ($d in (Split-Path $exe), "$env:ProgramData\UltraVNC", "$env:APPDATA\UltraVNC") {
+            New-Item -ItemType Directory -Force $d | Out-Null
+            Set-Content -Encoding ascii "$d\ultravnc.ini" $ini
+          }
+          Start-Process $exe -ArgumentList '-run'
+          "RUSTVNC_RESTART=$exe" >> $env:GITHUB_ENV
+      - name: Esperar al servidor
+        run: |
+          for ($i = 0; $i -lt 30; $i++) {
+            if ((Test-NetConnection 127.0.0.1 -Port 5900 -WarningAction SilentlyContinue).TcpTestSucceeded) { exit 0 }
+            Start-Sleep 1
+          }
+          Get-Process | Where-Object Name -match 'vnc'; exit 1
+      - name: Probar con ${{ matrix.servidor }}
+        run: cargo test --test windows_servers -- --ignored --nocapture ${{ matrix.servidor }}

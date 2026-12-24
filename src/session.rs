@@ -2,10 +2,12 @@
 //! hasta que el usuario la cierra.
 use crate::rfb::conn::{self, Events, Out, Params, Timing};
 use crate::rfb::framebuffer::Framebuffer;
+use crate::files::Files;
 use crate::rfb::VncError;
+use crate::rfb::ext::{Caps, FileMsg};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,7 +66,7 @@ enum Ctl {
     Stop,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     fb: Mutex<Framebuffer>,
     state: Mutex<State>,
     name: Mutex<String>,
@@ -73,11 +75,26 @@ struct Shared {
     sock: Mutex<Option<TcpStream>>,
     view: Mutex<(Option<u8>, bool)>,
     auto: AtomicBool,
-    stop: AtomicBool,
+    pub(crate) stop: AtomicBool,
+    pub(crate) caps: Mutex<Caps>,
+    /// Respuestas de archivos. Solo se encolan si alguien las espera.
+    file_tx: SyncSender<FileMsg>,
+    pub(crate) file_wanted: AtomicBool,
+    pub(crate) pending: AtomicUsize,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Shared {
+    pub(crate) fn wake(&self) {
+        (self.wake)();
+    }
+    /// `false` si no hay conexión.
+    pub(crate) fn send(&self, m: Out) -> bool {
+        if let Out::Raw(d) = &m {
+            self.pending.fetch_add(d.len(), Relaxed);
+        }
+        self.out.lock().unwrap().as_ref().is_some_and(|tx| tx.send(m).is_ok())
+    }
     fn set(&self, s: State) {
         *self.state.lock().unwrap() = s;
         (self.wake)();
@@ -110,6 +127,16 @@ impl Events for Conn<'_> {
         *self.sh.clip.lock().unwrap() = Some(text);
         (self.sh.wake)();
     }
+    fn caps(&self, caps: Caps) {
+        *self.sh.caps.lock().unwrap() = caps;
+        (self.sh.wake)();
+    }
+    fn file(&self, msg: FileMsg) {
+        // Con la cola llena se frena la lectura de la red: control de flujo.
+        if self.sh.file_wanted.load(Relaxed) {
+            let _ = self.sh.file_tx.send(msg);
+        }
+    }
     fn stopped(&self) -> bool {
         self.sh.stop.load(Relaxed)
     }
@@ -120,11 +147,13 @@ impl Events for Conn<'_> {
 
 pub struct Session {
     sh: Arc<Shared>,
+    pub files: Files,
     ctl: Sender<Ctl>,
 }
 
 impl Session {
     pub fn start(c: Config, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (file_tx, file_rx) = sync_channel(64);
         let sh = Arc::new(Shared {
             fb: Mutex::default(),
             state: Mutex::new(State::Connecting { attempt: 1, last_error: None }),
@@ -135,6 +164,10 @@ impl Session {
             view: Mutex::new((c.quality, c.view_only)),
             auto: AtomicBool::new(c.auto_reconnect),
             stop: AtomicBool::new(false),
+            caps: Mutex::default(),
+            file_tx,
+            file_wanted: AtomicBool::new(false),
+            pending: AtomicUsize::new(0),
             wake: Box::new(wake),
         });
         let (ctl, rx) = channel();
@@ -146,7 +179,8 @@ impl Session {
                 s.set(State::Closed);
             })
             .expect("no se pudo crear el hilo de la sesión");
-        Self { sh, ctl }
+        let files = Files::start(sh.clone(), file_rx);
+        Self { sh, files, ctl }
     }
 
     pub fn state(&self) -> State {
@@ -167,9 +201,14 @@ impl Session {
     /// Se descarta sin más si no hay conexión: reenviar teclas o clics
     /// antiguos a un equipo recién arrancado sería peligroso.
     pub fn send(&self, m: Out) {
-        if let Some(tx) = &*self.sh.out.lock().unwrap() {
-            let _ = tx.send(m);
-        }
+        self.sh.send(m);
+    }
+    pub fn caps(&self) -> Caps {
+        self.sh.caps.lock().unwrap().clone()
+    }
+    pub fn cut_text(&self, t: String) {
+        let utf8 = self.sh.caps.lock().unwrap().utf8_clipboard();
+        self.send(if utf8 { Out::CutTextUtf8(t) } else { Out::CutText(t) });
     }
     pub fn password(&self, p: String) {
         let _ = self.ctl.send(Ctl::Password(p));
@@ -228,10 +267,16 @@ fn run(sh: &Shared, mut c: Config, ctl: &Receiver<Ctl>) {
             password: c.password.as_deref(),
             timing: p.timing,
             initial: sh.encodings(),
+            pending: &sh.pending,
         };
         let Err(err) = conn::run(params, &sh.fb, &ev, &tx, rx);
         *sh.out.lock().unwrap() = None;
         *sh.sock.lock().unwrap() = None;
+        *sh.caps.lock().unwrap() = Caps::default();
+        if sh.file_wanted.load(Relaxed) {
+            // Cola llena: quien espera ya verá que no hay conexión.
+            let _ = sh.file_tx.try_send(FileMsg::Lost);
+        }
         if sh.stop.load(Relaxed) {
             return;
         }

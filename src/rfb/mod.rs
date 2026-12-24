@@ -2,6 +2,7 @@
 //! TightVNC, TigerVNC, UltraVNC y x11vnc.
 pub mod conn;
 pub mod decode;
+pub mod ext;
 pub mod framebuffer;
 pub mod handshake;
 pub mod wire;
@@ -84,6 +85,9 @@ pub mod enc {
     pub const LAST_RECT: i32 = -224;
     pub const CURSOR: i32 = -239;
     pub const EXT_DESKTOP_SIZE: i32 = -308;
+    /// UltraVNC: pide que anuncie su transferencia de archivos y sus monitores.
+    pub const ULTRA_FILES: i32 = 0xFFFF_8002u32 as i32;
+    pub const ULTRA_MONITORS: i32 = 0xFFFF_8005u32 as i32;
     /// Base de los niveles de calidad JPEG 0..=9 de Tight.
     pub const QUALITY_0: i32 = -32;
     /// Base de los niveles de compresión 0..=9 de Tight.

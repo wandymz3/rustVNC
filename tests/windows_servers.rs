@@ -1,0 +1,141 @@
+//! Contra TightVNC y UltraVNC de verdad, en Windows. Los prepara
+//! `.github/workflows/windows.yml`; aquí se indica el puerto.
+#![cfg(windows)]
+use rustvnc::files::{Dest, Event};
+use rustvnc::rfb::ext::FileProtocol;
+use rustvnc::session::{Config, Policy, Session, State};
+use std::fs;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+fn wait<T>(what: &str, s: &Session, f: impl Fn() -> Option<T>) -> T {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(30) {
+        if let Some(r) = f() {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("tiempo agotado: {what}; {:?}; {:?}; {:?}", s.state(), s.caps(), s.files.take_events());
+}
+fn ok(s: &Session, what: &str) -> Event {
+    let e = wait(what, s, || s.files.take_events().pop());
+    if let Event::Error(e) = e {
+        panic!("{what}: {e}");
+    }
+    e
+}
+fn list(s: &Session, path: Option<&str>) -> rustvnc::files::Status {
+    s.files.open(path.map(Into::into));
+    let st = wait("listado", s, || Some(s.files.status()).filter(|s| !s.loading));
+    assert_eq!(format!("{:?}", s.files.take_events()), "[]");
+    st
+}
+
+fn exercise(port: u16, tight: bool) {
+    let s = Session::start(
+        Config {
+            host: "127.0.0.1".into(),
+            port,
+            password: Some("secreto1".into()),
+            quality: Some(8),
+            view_only: false,
+            auto_reconnect: true,
+            policy: Policy::default(),
+        },
+        || {},
+    );
+    wait("conexión", &s, || match s.state() {
+        State::Connected { .. } => Some(()),
+        State::NeedPassword { error } => panic!("contraseña: {error:?}"),
+        _ => None,
+    });
+    wait("imagen", &s, || {
+        let f = s.framebuffer().lock().unwrap();
+        f.data.chunks(4).any(|p| p[..3] != [0; 3]).then_some(())
+    });
+    let p = wait("archivos", &s, || s.caps().files());
+    println!("{p:?} {:?} pantallas {:?}", s.caps(), s.framebuffer().lock().unwrap().screens);
+    assert_eq!(p == FileProtocol::Tight, tight);
+
+    let root = list(&s, Some("/"));
+    assert!(root.entries.iter().any(|e| e.name == "C:" && e.dir), "{root:?}");
+    let desk = list(&s, None);
+    println!("escritorio: {}", desk.path);
+    assert!(desk.path.ends_with("Desktop"), "{}", desk.path);
+
+    let base = std::env::temp_dir().join(format!("rustvnc-real-{port}"));
+    let _ = fs::remove_dir_all(&base);
+    let (src, dst) = (base.join("origen"), base.join("destino"));
+    fs::create_dir_all(src.join("carpeta ñ/dentro")).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    let big: Vec<u8> = (0..20_000_000u32).map(|i| (i.wrapping_mul(i) >> 9) as u8).collect();
+    fs::write(src.join("carpeta ñ/dentro/grande.bin"), &big).unwrap();
+    fs::write(src.join("carpeta ñ/vacío.txt"), "").unwrap();
+    let day = fs::File::create(src.join("fecha.txt")).unwrap();
+    day.set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_020)).unwrap();
+    drop(day);
+
+    // Ruta larga y con «ñ», escrita como la vería el servidor.
+    let long = fs::canonicalize(&dst).unwrap().display().to_string();
+    let remote = format!("/{}", long.trim_start_matches(r"\\?\").replace('\\', "/"));
+    let t = Instant::now();
+    s.files.upload(vec![src.join("carpeta ñ"), src.join("fecha.txt")], Some(remote.clone()));
+    ok(&s, "subir");
+    println!("subida: {:?}", t.elapsed());
+    assert!(fs::read(dst.join("carpeta ñ/dentro/grande.bin")).unwrap() == big);
+    assert_eq!(fs::read(dst.join("carpeta ñ/vacío.txt")).unwrap(), b"");
+    let m = fs::metadata(dst.join("fecha.txt")).unwrap().modified().unwrap();
+    println!("fecha: {:?}", m.duration_since(UNIX_EPOCH));
+
+    let l = list(&s, Some(&remote));
+    let e = l.entries.iter().find(|e| e.name == "fecha.txt").unwrap();
+    assert_eq!(e.modified / 60_000, 1_600_000_020 / 60, "{e:?}");
+
+    let t = Instant::now();
+    s.files.download(vec![(format!("{remote}/carpeta ñ"), true)], Dest::Clipboard);
+    let Event::Clipboard(p) = ok(&s, "bajar") else { panic!() };
+    println!("bajada: {:?}", t.elapsed());
+    assert!(fs::read(p[0].join("dentro/grande.bin")).unwrap() == big);
+    arboard::Clipboard::new().unwrap().set().file_list(&p).unwrap();
+    assert_eq!(arboard::Clipboard::new().unwrap().get().file_list().unwrap().len(), 1);
+
+    s.files.rename(format!("{remote}/fecha.txt"), format!("{remote}/día.txt"));
+    s.files.mkdir(format!("{remote}/nueva"));
+    let n = list(&s, Some(&remote)).entries.into_iter().map(|e| e.name).collect::<Vec<_>>();
+    assert_eq!(n, ["carpeta ñ", "nueva", "día.txt"]);
+    s.files.delete(vec![(format!("{remote}/carpeta ñ"), true), (format!("{remote}/día.txt"), false)]);
+    ok(&s, "eliminar");
+    assert_eq!(list(&s, Some(&remote)).entries.len(), 1);
+
+    s.cut_text("portapapeles ñ".into());
+    wait("portapapeles", &s, || {
+        let t = arboard::Clipboard::new().ok()?.get_text().ok()?;
+        (t == "portapapeles ñ").then_some(())
+    });
+
+    // El sondeo de vida no debe confundir un escritorio quieto con un corte.
+    std::thread::sleep(Duration::from_secs(20));
+    assert!(s.is_connected(), "{:?}", s.state());
+
+    // Reinicio del servidor.
+    let exe = if tight { "tvnserver.exe" } else { "winvnc.exe" };
+    std::process::Command::new("taskkill").args(["/f", "/im", exe]).status().unwrap();
+    wait("corte", &s, || (!s.is_connected()).then_some(()));
+    let start = std::env::var("RUSTVNC_RESTART").unwrap();
+    std::process::Command::new(start).arg("-run").spawn().unwrap();
+    wait("reconexión", &s, || s.is_connected().then_some(()));
+    wait("archivos otra vez", &s, || s.caps().files());
+    list(&s, Some("/C:"));
+}
+
+#[test]
+#[ignore]
+fn tightvnc() {
+    exercise(5900, true);
+}
+
+#[test]
+#[ignore]
+fn ultravnc() {
+    exercise(5900, false);
+}
