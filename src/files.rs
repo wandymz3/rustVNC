@@ -282,7 +282,7 @@ impl Worker {
 
     fn show(&mut self, p: FileProtocol, path: String) -> Res<()> {
         let mut entries = self.list(p, &path)?;
-        entries.sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
+        entries.sort_by_cached_key(|e| (!e.dir, natural(&e.name)));
         let mut st = self.ui.status.lock().unwrap();
         st.path = path;
         st.entries = entries;
@@ -924,6 +924,27 @@ fn unexpected(m: &FileMsg) -> String {
     format!("Respuesta inesperada del servidor: {m}")
 }
 
+/// Orden del Explorador: «foto 2» va antes que «foto 10».
+fn natural(name: &str) -> Vec<(u128, String)> {
+    let (mut out, mut text, mut digits) = (vec![], String::new(), String::new());
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_digit() && digits.len() < 38 {
+            digits.push(c);
+            continue;
+        }
+        if !digits.is_empty() {
+            // El texto de antes desempata primero; luego, el número.
+            out.push((0, std::mem::take(&mut text)));
+            out.push((digits.parse().unwrap_or(0), String::new()));
+            digits.clear();
+        }
+        text.push(c);
+    }
+    out.push((0, text));
+    out.push((digits.parse().unwrap_or(0), String::new()));
+    out
+}
+
 fn plural(n: usize, what: &str) -> String {
     if n == 1 { format!("1 elemento {what}") } else { format!("{n} elementos {what}s") }
 }
@@ -1000,6 +1021,13 @@ mod tests {
         for n in ["a.txt", ".gitignore", "consola", "año nuevo (2).tar.gz", "COMA", "com10"] {
             assert!(safe_name(n), "{n:?}");
         }
+    }
+
+    #[test]
+    fn natural_order() {
+        let mut v = ["foto 10.jpg", "Foto 2.jpg", "foto.jpg", "año", "foto 2b.jpg", "10", "9"];
+        v.sort_by_key(|n| natural(n));
+        assert_eq!(v, ["9", "10", "año", "Foto 2.jpg", "foto 2b.jpg", "foto 10.jpg", "foto.jpg"]);
     }
 
     #[test]

@@ -7,6 +7,8 @@ use egui::{Event, Key, Modifiers};
 pub struct Keyboard {
     mods: Modifiers,
     down: Vec<(Key, u32)>,
+    /// Ya llegó el `Paste` de la V que está pulsada.
+    pasted: bool,
 }
 
 impl Keyboard {
@@ -27,6 +29,7 @@ impl Keyboard {
                     }
                 }
                 Event::Copy | Event::Cut | Event::Paste(_) => {
+                    self.pasted |= matches!(e, Event::Paste(_));
                     let s = match e {
                         Event::Copy => 'c',
                         Event::Cut => 'x',
@@ -63,6 +66,10 @@ impl Keyboard {
         if !pressed {
             if let Some(i) = self.down.iter().position(|d| d.0 == k) {
                 out.push(KeyEvent::Key { down: false, sym: self.down.swap_remove(i).1 });
+            } else if k == Key::V && !std::mem::take(&mut self.pasted) && m.ctrl {
+                // Sin texto en el portapapeles, egui se calla el Ctrl+V.
+                out.push(KeyEvent::Key { down: true, sym: 'v' as u32 });
+                out.push(KeyEvent::Key { down: false, sym: 'v' as u32 });
             }
             return;
         }

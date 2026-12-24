@@ -55,7 +55,7 @@ jobs:
           Get-Process winvnc -ErrorAction SilentlyContinue | Stop-Process -Force
           $exe = (Get-ChildItem 'C:\Program Files' -Recurse -Filter winvnc.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
           "exe: $exe"; (Get-Item $exe).VersionInfo.FileVersion
-          $ini = "[ultravnc]`r`npasswd=c5e69d805b0da09700`r`npasswd2=c5e69d805b0da09700`r`n[admin]`r`nFileTransferEnabled=1`r`nFTUserImpersonation=0`r`nAllowLoopback=1`r`nAuthRequired=1`r`nSocketConnect=1`r`nAutoPortSelect=0`r`nPortNumber=5900`r`nInputsEnabled=1`r`nQuerySetting=2`r`nMSLogonRequired=0`r`n"
+          $ini = "[ultravnc]`r`npasswd=c5e69d805b0da09700`r`npasswd2=c5e69d805b0da09700`r`n[admin]`r`nFileTransferEnabled=1`r`nFTUserImpersonation=0`r`nAllowLoopback=1`r`nAuthRequired=1`r`nSocketConnect=1`r`nAutoPortSelect=0`r`nPortNumber=5900`r`nInputsEnabled=1`r`nQuerySetting=2`r`nDebugMode=2`r`nDebugLevel=10`r`npath=C:\`r`nMSLogonRequired=0`r`n"
           foreach ($d in (Split-Path $exe), "$env:ProgramData\UltraVNC", "$env:APPDATA\UltraVNC") {
             New-Item -ItemType Directory -Force $d | Out-Null
             Set-Content -Encoding ascii "$d\ultravnc.ini" $ini
@@ -73,3 +73,6 @@ jobs:
       - name: Probar con ${{ matrix.servidor }}
         if: matrix.servidor != 'ninguno'
         run: cargo test --test windows_servers -- --ignored --nocapture ${{ matrix.servidor }}
+      - name: Registro del servidor
+        if: failure() && matrix.servidor == 'ultravnc'
+        run: Get-ChildItem C:\,(Split-Path $env:RUSTVNC_RESTART) -Filter *.log | ForEach-Object { $_.FullName; Get-Content $_ -Tail 80 }

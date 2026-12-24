@@ -85,7 +85,7 @@ impl Panel {
             if focused && self.dialog.is_none() && st.conflict.is_none() {
                 self.keys(&ctx, files, &st, &mut out);
             }
-            out.modal = self.dialogs(&ctx, files, &st);
+            out.modal |= self.dialogs(&ctx, files, &st);
         } else {
             self.dialog = None;
         }
@@ -243,7 +243,7 @@ impl Panel {
                     }
                     r.context_menu(|ui| {
                         out.modal = true;
-                        ui.set_min_width(210.0);
+                        ui.set_width(230.0);
                         let picked = self.picked(st);
                         if item(ui, ico::DOWNLOAD, "Bajar a Descargas").clicked() {
                             download(files, picked.clone());
@@ -362,29 +362,9 @@ impl Panel {
 
     /// Devuelve si hay un cuadro en pantalla.
     fn dialogs(&mut self, ctx: &egui::Context, files: &Files, st: &Status) -> bool {
-        if let Some(name) = &st.conflict {
-            egui::Modal::new(egui::Id::unique("conflicto")).show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.heading("Ya existe");
-                ui.label(format!("En el destino ya hay «{name}»."));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.add(primary("Conservar los dos")).clicked() {
-                        files.resolve(Conflict::KeepBoth);
-                    }
-                    if ui.button("Reemplazar").clicked() {
-                        files.resolve(Conflict::Replace);
-                    }
-                    if ui.button("Cancelar").clicked() {
-                        files.resolve(Conflict::Cancel);
-                    }
-                });
-            });
-            return true;
-        }
         let Some(d) = &mut self.dialog else { return false };
         let mut close = false;
-        let m = egui::Modal::new(egui::Id::unique("archivos-dialogo")).show(ctx, |ui| {
+        let m = modal("archivos-dialogo").show(ctx, |ui| {
             ui.set_width(360.0);
             match d {
                 Dialog::NewFolder { name, focus } => {
@@ -423,6 +403,48 @@ impl Panel {
         }
         true
     }
+}
+
+/// Pregunta por un nombre repetido. Sale aunque el panel esté cerrado, porque
+/// la copia espera la respuesta. Devuelve si está en pantalla.
+pub fn conflict(ctx: &egui::Context, files: &Files, st: &Status) -> bool {
+    let Some(name) = &st.conflict else { return false };
+        modal("conflicto").show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Ya existe");
+            ui.label(format!("En el destino ya hay «{name}»."));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary("Conservar los dos")).clicked() {
+                    files.resolve(Conflict::KeepBoth);
+                }
+                if ui.button("Reemplazar").clicked() {
+                    files.resolve(Conflict::Replace);
+                }
+                if ui.button("Cancelar").clicked() {
+                    files.resolve(Conflict::Cancel);
+                }
+            });
+        });
+    true
+}
+
+/// Avance de la copia, para cuando el panel está cerrado.
+pub fn floating_progress(ctx: &egui::Context, files: &Files, st: &Status, bottom: egui::Pos2) {
+    if st.progress.is_none() {
+        return;
+    }
+    egui::Area::new(egui::Id::unique("avance"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(bottom)
+        .show(ctx, |ui| {
+            let line = egui::Stroke::new(1.0, BORDER);
+            egui::Frame::new().fill(PANEL).stroke(line).corner_radius(12).inner_margin(12).show(ui, |ui| {
+                ui.set_width(320.0);
+                progress(ui, files, st);
+            });
+        });
 }
 
 /// Campo de nombre con sus botones. `true` al aceptar un nombre válido.
@@ -513,7 +535,7 @@ fn date(ms: u64) -> String {
 
 /// Texto para avisar de adónde va una subida.
 pub fn destination(path: Option<&str>) -> String {
-    path.map_or_else(|| "el escritorio remoto".into(), pretty)
+    path.map_or_else(|| "al escritorio remoto".into(), |p| format!("a {}", pretty(p)))
 }
 
 #[cfg(test)]

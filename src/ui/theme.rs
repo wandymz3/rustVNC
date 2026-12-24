@@ -24,8 +24,9 @@ pub mod ico {
     pub const HOME: &str = "\u{e2c2}";
     pub const PLUS: &str = "\u{e3d4}";
     pub const MONITOR: &str = "\u{e32e}";
-    pub const EXPAND: &str = "\u{e0a2}";
-    pub const SHRINK: &str = "\u{e09a}";
+    pub const EXPAND: &str = "\u{e1d0}";
+    pub const SHRINK: &str = "\u{e1ce}";
+    pub const FIT: &str = "\u{e626}";
     pub const FOLDER: &str = "\u{e24a}";
     pub const FOLDER_OPEN: &str = "\u{e256}";
     pub const FILE: &str = "\u{e230}";
@@ -169,7 +170,7 @@ pub fn menu(r: &egui::Response, keep_open: bool, add: impl FnOnce(&mut egui::Ui)
     egui::Popup::menu(r)
         .close_behavior(if keep_open { CloseOnClickOutside } else { CloseOnClick })
         .show(|ui| {
-            ui.set_min_width(200.0);
+            ui.set_width(250.0);
             add(ui);
         })
         .is_some()
@@ -200,6 +201,15 @@ pub fn entry(ui: &mut egui::Ui, i: &str, text: &str, on: bool) -> egui::Response
     p.text(mid + Vec2::new(17.0, 0.0), egui::Align2::CENTER_CENTER, i, icon_font(17.0), color);
     p.galley(egui::pos2(mid.x + 34.0, mid.y - g.size().y / 2.0), g, color);
     r
+}
+
+pub fn modal(id: &'static str) -> egui::Modal {
+    let frame = egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(16)
+        .inner_margin(22);
+    egui::Modal::new(egui::Id::unique(id)).frame(frame)
 }
 
 pub fn section(ui: &mut egui::Ui, text: &str) {

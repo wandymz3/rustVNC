@@ -81,14 +81,18 @@ impl Home {
             }
             ui.label(RichText::new("Tus equipos").font(bold(16.0)));
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::splat(16.0);
-                    for c in store.list.clone() {
-                        if let Some(a) = self.card(ui, store, &c) {
-                            act = Some(a);
+                const GAP: f32 = 16.0;
+                ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+                let columns = ((ui.available_width() + GAP) / (CARD_SIZE.x + GAP)).max(1.0) as usize;
+                for row in store.list.clone().chunks(columns) {
+                    ui.horizontal(|ui| {
+                        for c in row {
+                            if let Some(a) = self.card(ui, store, c) {
+                                act = Some(a);
+                            }
                         }
-                    }
-                });
+                    });
+                }
             });
         });
         act.or_else(|| self.editor_window(ui.ctx(), store))
@@ -161,11 +165,8 @@ impl Home {
                 ui.close();
             }
         };
-        let more = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
-                tool_sized(ui, ico::MORE, "Más opciones", false, at.size())
-            })
-            .inner;
+        let corner = egui::UiBuilder::new().max_rect(at).id_salt(&c.id);
+        let more = tool_sized(&mut ui.new_child(corner), ico::MORE, "Más opciones", false, at.size());
         menu(&more, false, |ui| options(ui, self));
         r.context_menu(|ui| options(ui, self));
         if r.clicked() {
@@ -179,7 +180,7 @@ impl Home {
         let mut act = None;
         let mut done = false;
         let title = if e.is_new { "Nueva conexión" } else { "Editar conexión" };
-        let m = egui::Modal::new(egui::Id::unique("editor")).show(ctx, |ui| {
+        let m = modal("editor").show(ctx, |ui| {
             ui.set_width(400.0);
             ui.heading(title);
             ui.add_space(6.0);
@@ -264,7 +265,7 @@ impl Home {
     fn delete_window(&mut self, ctx: &egui::Context, store: &mut Store) -> Option<Action> {
         let c = self.deleting.clone()?;
         let mut act = None;
-        let m = egui::Modal::new(egui::Id::unique("eliminar")).show(ctx, |ui| {
+        let m = modal("eliminar").show(ctx, |ui| {
             ui.set_width(340.0);
             ui.heading(format!("¿Eliminar «{}»?", c.title()));
             ui.label("Se borran sus opciones y la contraseña guardada.");

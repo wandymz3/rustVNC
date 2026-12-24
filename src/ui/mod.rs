@@ -38,6 +38,7 @@ pub struct App {
     ctrl: bool,
     /// Ctrl+V convertido en una subida: la V no debe llegar al remoto.
     hold_v: bool,
+    #[allow(clippy::type_complexity)]
     picked: (Sender<(String, Picked)>, Receiver<(String, Picked)>),
     #[cfg(windows)]
     keys: Receiver<KeyEvent>,
@@ -255,7 +256,7 @@ impl App {
             }
         } else if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let text = if ok {
-                format!("Suelta para copiar a {}", files::destination(t.target_folder().as_deref()))
+                format!("Suelta para copiar {}", files::destination(t.target_folder().as_deref()))
             } else {
                 "Este equipo no admite archivos ahora mismo".into()
             };

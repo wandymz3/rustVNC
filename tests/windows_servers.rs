@@ -107,16 +107,20 @@ fn exercise(port: u16, tight: bool) {
     ok(&s, "eliminar");
     assert_eq!(list(&s, Some(&remote)).entries.len(), 1);
 
-    let t = Instant::now();
     s.cut_text("portapapeles ñ".into());
-    loop {
-        let got = arboard::Clipboard::new().and_then(|mut c| c.get_text());
-        if got.as_deref().is_ok_and(|t| t == "portapapeles ñ") {
+    let mut got = Err(arboard::Error::ContentNotAvailable);
+    for i in 0..10 {
+        // Sin mirar a cada momento: solo un programa puede abrirlo a la vez.
+        std::thread::sleep(Duration::from_secs(1));
+        let mut c = arboard::Clipboard::new().unwrap();
+        println!("{i}: archivos {:?}", c.get().file_list());
+        got = c.get_text();
+        if got.is_ok() {
             break;
         }
-        assert!(t.elapsed() < Duration::from_secs(10), "portapapeles: {got:?}");
-        std::thread::sleep(Duration::from_millis(100));
+        s.cut_text("portapapeles ñ".into());
     }
+    assert_eq!(got.unwrap(), "portapapeles ñ");
 
     // El sondeo de vida no debe confundir un escritorio quieto con un corte.
     std::thread::sleep(Duration::from_secs(20));

@@ -125,7 +125,7 @@ impl Tab {
         let to = self.target_folder();
         let n = files.len();
         let what = if n == 1 { "1 elemento".into() } else { format!("{n} elementos") };
-        self.toasts.info(format!("Copiando {what} a {}", super::files::destination(to.as_deref())));
+        self.toasts.info(format!("Copiando {what} {}", super::files::destination(to.as_deref())));
         self.session.files.upload(files, to);
     }
 
@@ -194,6 +194,12 @@ impl Tab {
             self.floating_bar(ui.ctx(), area, &screens, &mut out);
         }
         self.overlay(ui.ctx(), area, &mut out);
+        let st = self.session.files.status();
+        self.popup_open |= super::files::conflict(ui.ctx(), &self.session.files, &st);
+        if !self.panel_open {
+            let at = area.center_bottom() - Vec2::new(0.0, 16.0);
+            super::files::floating_progress(ui.ctx(), &self.session.files, &st, at);
+        }
         for e in self.session.files.take_events() {
             match e {
                 Event::Ok(t) => self.toasts.info(t),
@@ -358,7 +364,7 @@ impl Tab {
     }
 
     fn options(&mut self, ui: &mut egui::Ui, out: &mut Response) {
-        ui.set_min_width(290.0);
+        ui.set_width(310.0);
         let c = &mut self.conn;
         let mut view = false;
         if ui.checkbox(&mut c.auto_reconnect, "Reconectar automáticamente").changed() {
@@ -467,7 +473,7 @@ impl Tab {
         let r = ui.add_sized([52.0, 30.0], b).on_hover_text("Elegir el zoom");
         self.popup_open |= menu(&r, false, |ui| {
             for (name, z) in [("Ajustar a la ventana", Zoom::Fit), ("Ajustar al ancho", Zoom::Width)] {
-                if entry(ui, ico::SHRINK, name, self.conn.zoom == z).clicked() {
+                if entry(ui, ico::FIT, name, self.conn.zoom == z).clicked() {
                     self.set_zoom(z, out);
                 }
             }
@@ -484,7 +490,7 @@ impl Tab {
             self.set_zoom(step(self.scale, true), out);
         }
         let hint = if fit { "Quitar el ajuste a la ventana" } else { "Ajustar a la ventana" };
-        if tool(ui, ico::SHRINK, hint, fit).clicked() {
+        if tool(ui, ico::FIT, hint, fit).clicked() {
             self.set_zoom(if fit { self.last_zoom } else { Zoom::Fit }, out);
         }
     }
@@ -530,7 +536,10 @@ impl Tab {
         };
         let size = Vec2::new(area.w as f32, area.h as f32);
         let ppp = ui.ctx().pixels_per_point();
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let bars = &mut ui.spacing_mut().scroll;
+        *bars = egui::style::ScrollStyle::solid();
+        // La imagen se ve tal cual, sin sombras en los bordes.
+        bars.fade.strength = 0.0;
         let room = ui.available_size();
         let before = self.scale;
         self.scale = scale(zoom, (size.x, size.y), (room.x * ppp, room.y * ppp));
