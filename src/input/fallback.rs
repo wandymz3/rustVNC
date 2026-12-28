@@ -1,5 +1,5 @@
-//! Teclado a partir de los eventos de egui. Se usa fuera de Windows; pierde
-//! las combinaciones que se queda el sistema.
+//! Teclado a partir de los eventos de egui. Se usa fuera de Windows, y en
+//! Windows si falla el gancho; pierde las combinaciones que se queda el sistema.
 use super::{KeyEvent, from_char, sym};
 use egui::{Event, Key, Modifiers};
 
@@ -9,6 +9,20 @@ pub struct Keyboard {
     down: Vec<(Key, u32)>,
     /// Ya llegó el `Paste` de la V que está pulsada.
     pasted: bool,
+}
+
+/// Hay teclas que el gancho de Windows debería haberse quedado: no funciona.
+/// `grab`: también se queda Alt+Tab y similares.
+pub fn missed_by_hook(events: &[Event], grab: bool) -> bool {
+    events.iter().any(|e| match e {
+        Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_) => true,
+        Event::Key { key, pressed: true, modifiers: m, .. } => {
+            let local = (m.alt && matches!(key, Key::Tab | Key::Escape | Key::Space))
+                || (m.ctrl && *key == Key::Escape);
+            grab || !local
+        }
+        _ => false,
+    })
 }
 
 impl Keyboard {

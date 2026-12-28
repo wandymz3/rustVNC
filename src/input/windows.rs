@@ -5,22 +5,28 @@
 use super::{KeyEvent, compose, from_char, sym};
 use std::ptr::null_mut;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
+use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+const RENEW_MS: u32 = 3000;
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static GRAB: AtomicBool = AtomicBool::new(true);
+/// El gancho instalado.
+static CURRENT: AtomicIsize = AtomicIsize::new(0);
 static CAPS: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<Hook>> = Mutex::new(None);
 
 struct Hook {
     tx: Sender<KeyEvent>,
-    wake: Box<dyn Fn() + Send>,
     /// Tecla física -> lo que se envió al pulsarla, para soltar lo mismo.
     down: Vec<(u32, u32)>,
     altgr: bool,
@@ -30,15 +36,48 @@ struct Hook {
 
 /// Instala el gancho en un hilo propio (necesita su bucle de mensajes).
 pub fn install(wake: impl Fn() + Send + 'static) -> Receiver<KeyEvent> {
-    let (tx, rx) = channel();
-    *STATE.lock().unwrap() = Some(Hook { tx, wake: Box::new(wake), down: vec![], altgr: false, dead: None });
+    // winit registra el teclado como «raw input», y entonces Windows no llama a
+    // los ganchos de un proceso mientras su propia ventana está delante.
+    // Solo lo usa para eventos que egui descarta.
+    let keyboard =
+        RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_REMOVE, hwndTarget: null_mut() };
+    // SAFETY: un elemento del tamaño indicado.
+    unsafe { RegisterRawInputDevices(&keyboard, 1, size_of::<RAWINPUTDEVICE>() as u32) };
+
+    let (tx, inner) = channel();
+    let (out, rx) = channel();
+    *STATE.lock().unwrap() = Some(Hook { tx, down: vec![], altgr: false, dead: None });
+    // El aviso sale de otro hilo: Windows retira sin decir nada los ganchos
+    // que tardan, y despertar a la ventana puede tardar si está ocupada.
+    std::thread::spawn(move || {
+        while let Ok(k) = inner.recv() {
+            if out.send(k).is_err() {
+                return;
+            }
+            wake();
+        }
+    });
     std::thread::spawn(|| {
         // SAFETY: gancho global estándar; `hook` es una función estática y el
         // hilo atiende mensajes mientras vive el proceso.
         unsafe {
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            let set = || {
+                let module = GetModuleHandleW(std::ptr::null());
+                CURRENT.store(SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), module, 0) as isize, Relaxed);
+            };
+            set();
+            // Renovarlo cada poco lo recupera si Windows lo retiró, y lo pone
+            // delante de los que hayan instalado otros programas.
+            SetTimer(null_mut(), 0, RENEW_MS, None);
             let mut m: MSG = std::mem::zeroed();
-            while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {}
+            while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                if m.message == WM_TIMER {
+                    // Si ya no existe, falla sin más.
+                    UnhookWindowsHookEx(CURRENT.load(Relaxed) as HHOOK);
+                    set();
+                }
+            }
         }
     });
     rx
@@ -53,6 +92,16 @@ pub fn update(active: bool, grab: bool) {
     if ACTIVE.swap(active, Relaxed) && !active {
         release_all();
     }
+}
+
+/// Deja de capturar y devuelve lo que hay que soltar.
+pub fn release() -> Vec<KeyEvent> {
+    ACTIVE.store(false, Relaxed);
+    let mut guard = STATE.lock().unwrap();
+    let Some(h) = &mut *guard else { return vec![] };
+    h.altgr = false;
+    h.dead = None;
+    h.down.drain(..).map(|(_, sym)| KeyEvent::Key { down: false, sym }).collect()
 }
 
 fn release_all() {
@@ -125,7 +174,6 @@ fn handle(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
         let Some(i) = h.down.iter().position(|d| d.0 == id) else { return false };
         let sym = h.down.swap_remove(i).1;
         let _ = h.tx.send(KeyEvent::Key { down: false, sym });
-        (h.wake)();
         return grab || !is_mod;
     }
     let ctrl = held(h, &[sym::CTRL_L, sym::CTRL_R]);
@@ -133,7 +181,6 @@ fn handle(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
     let shift = held(h, &[sym::SHIFT_L, sym::SHIFT_R]);
     if vk == b'F' as u16 && ctrl && alt && shift {
         let _ = h.tx.send(KeyEvent::ToggleFullscreen);
-        (h.wake)();
         return true;
     }
     if !grab
@@ -170,7 +217,6 @@ fn handle(k: &KBDLLHOOKSTRUCT, up: bool) -> bool {
             let _ = h.tx.send(KeyEvent::Key { down: true, sym: last });
         }
     }
-    (h.wake)();
     grab || !is_mod
 }
 
@@ -289,5 +335,68 @@ mod tests {
         assert_eq!(press(VK_OEM_7, true, false), Typed::Dead('¨'));
         assert_eq!(press(VK_OEM_1, false, false), Typed::Dead('`'));
         assert_eq!(press(b'A' as u16, true, false), text("A"));
+    }
+
+    /// El gancho de verdad, con teclas inyectadas en una ventana propia.
+    /// Necesita un escritorio: se ejecuta en GitHub Actions.
+    #[test]
+    #[ignore]
+    fn hook_survives_being_removed() {
+        use std::time::{Duration, Instant};
+        // SAFETY: ventana estándar, usada solo desde este hilo.
+        let pump = |t: Duration| unsafe {
+            let end = Instant::now() + t;
+            let mut m: MSG = std::mem::zeroed();
+            while Instant::now() < end {
+                while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let press = |vk: u16| {
+            for flags in [0, KEYEVENTF_KEYUP] {
+                let ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 };
+                let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+                // SAFETY: un elemento del tamaño indicado.
+                unsafe { SendInput(1, &i, size_of::<INPUT>() as i32) };
+            }
+        };
+        let class: Vec<u16> = "EDIT\0".encode_utf16().collect();
+        press(VK_MENU);
+        // SAFETY: clase del sistema y cadenas terminadas en cero. La tecla Alt
+        // es lo que permite a un proceso traer su ventana delante.
+        unsafe {
+            let w = CreateWindowExW(
+                WS_EX_TOPMOST, class.as_ptr(), class.as_ptr(), WS_POPUP | WS_VISIBLE,
+                50, 50, 400, 300, null_mut(), null_mut(), null_mut(), null_mut(),
+            );
+            assert!(!w.is_null());
+            SetForegroundWindow(w);
+        }
+        pump(Duration::from_millis(500));
+        assert!(in_foreground(), "la ventana de prueba no está delante");
+
+        // Una ventana atascada no debe frenar el gancho.
+        let rx = install(|| std::thread::sleep(Duration::from_millis(400)));
+        update(true, true);
+        pump(Duration::from_millis(300));
+        let got = || rx.try_iter().filter(|k| matches!(k, KeyEvent::Key { down: true, .. })).count();
+        let t = Instant::now();
+        (0..20).for_each(|_| press(b'A' as u16));
+        println!("20 pulsaciones: {:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(1), "el gancho tarda");
+        pump(Duration::from_secs(18));
+        assert_eq!(got(), 20);
+
+        // Igual que lo retira Windows: por detrás y sin avisar.
+        // SAFETY: identificador devuelto por SetWindowsHookExW.
+        unsafe { UnhookWindowsHookEx(CURRENT.load(Relaxed) as HHOOK) };
+        pump(Duration::from_millis(RENEW_MS as u64 + 500));
+        press(b'B' as u16);
+        pump(Duration::from_secs(1));
+        assert_eq!(got(), 1, "el gancho no volvió");
+        update(false, true);
     }
 }

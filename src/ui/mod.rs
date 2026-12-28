@@ -7,7 +7,6 @@ mod view;
 mod viewer;
 
 use crate::input::{KeyEvent, sym};
-#[cfg(not(windows))]
 use crate::input::fallback;
 use crate::session::{Config, Policy, Session};
 use crate::store::{Connection, Store, unprotect};
@@ -42,9 +41,10 @@ pub struct App {
     picked: (Sender<(String, Picked)>, Receiver<(String, Picked)>),
     #[cfg(windows)]
     keys: Receiver<KeyEvent>,
-    #[cfg(not(windows))]
     keyboard: fallback::Keyboard,
-    #[cfg(not(windows))]
+    /// El teclado llega por egui: siempre fuera de Windows, y allí solo
+    /// mientras el gancho no responda.
+    by_events: bool,
     pending_keys: Vec<KeyEvent>,
 }
 
@@ -70,9 +70,8 @@ impl App {
             picked: channel(),
             #[cfg(windows)]
             keys,
-            #[cfg(not(windows))]
             keyboard: Default::default(),
-            #[cfg(not(windows))]
+            by_events: cfg!(not(windows)),
             pending_keys: vec![],
         };
         if let Some((host, port)) = open {
@@ -299,10 +298,13 @@ fn tab_button(ui: &mut egui::Ui, text: &str, dot: Color32, on: bool, width: f32)
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw: &mut egui::RawInput) {
-        #[cfg(not(windows))]
-        if self.keyboard_target().is_some() {
-            self.pending_keys.extend(self.keyboard.take(&mut _raw.events));
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(i) = self.keyboard_target() else { return };
+        if !self.by_events {
+            self.by_events = fallback::missed_by_hook(&raw.events, self.tabs[i].conn.grab_keys);
+        }
+        if self.by_events {
+            self.pending_keys.extend(self.keyboard.take(&mut raw.events));
         }
     }
 
@@ -312,10 +314,17 @@ impl eframe::App for App {
         let before = self.keyboard_target();
 
         // Teclado: se reparte antes de dibujar, con la pestaña que lo recibió.
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut keys = std::mem::take(&mut self.pending_keys);
         #[cfg(windows)]
-        let keys: Vec<_> = self.keys.try_iter().collect();
-        #[cfg(not(windows))]
-        let keys = std::mem::take(&mut self.pending_keys);
+        {
+            let hooked: Vec<_> = self.keys.try_iter().collect();
+            if !hooked.is_empty() && self.by_events {
+                self.by_events = false;
+                keys.extend(self.keyboard.release_all());
+            }
+            keys.extend(hooked);
+        }
         for k in keys {
             match k {
                 KeyEvent::ToggleFullscreen => self.set_fullscreen(&ctx, !self.fullscreen),
@@ -395,13 +404,10 @@ impl eframe::App for App {
         if let Some(b) = before
             && target != Some(b)
         {
-            #[cfg(not(windows))]
-            let ups = self.keyboard.release_all();
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut ups = self.keyboard.release_all();
             #[cfg(windows)]
-            let ups = {
-                crate::input::windows::update(false, true);
-                self.keys.try_iter().collect::<Vec<_>>()
-            };
+            ups.extend(crate::input::windows::release());
             // Tras cerrar una pestaña el índice puede ser de otra; soltar
             // teclas de más es inofensivo.
             if let Some(t) = self.tabs.get_mut(b) {

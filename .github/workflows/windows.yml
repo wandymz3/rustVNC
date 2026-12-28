@@ -26,7 +26,23 @@ jobs:
           key: windows-${{ matrix.servidor }}-${{ hashFiles('Cargo.lock') }}
       - name: Pruebas del programa
         if: matrix.servidor == 'ninguno'
-        run: cargo test
+        timeout-minutes: 8
+        run: |
+          cargo test
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --lib hook_ -- --ignored --nocapture
+      - name: Teclear en la ventana del programa
+        if: matrix.servidor == 'ninguno' && !cancelled()
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # La máquina no tiene tarjeta gráfica: OpenGL por software.
+          gh release download -R pal1000/mesa-dist-win -p 'mesa3d-*-release-msvc.7z' -D mesa
+          7z x (Get-Item mesa/*.7z).FullName -omesa x64 -y | Out-Null
+          Copy-Item mesa/x64/*.dll target/debug
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          cargo test --test windows_app -- --ignored --nocapture
       - name: Compilar la prueba con servidores
         if: matrix.servidor != 'ninguno'
         run: cargo test --test windows_servers --no-run

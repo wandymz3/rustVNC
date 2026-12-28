@@ -33,6 +33,67 @@ fn list(s: &Session, path: Option<&str>) -> rustvnc::files::Status {
     st
 }
 
+/// Una ventana de texto en el equipo remoto, manejada solo por VNC: se le da el
+/// foco con un clic y se escribe en ella.
+fn typing(s: &Session) {
+    use rustvnc::input::{from_char, sym};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+        // SAFETY: ventana estándar cuyo bucle de mensajes corre en este hilo.
+        unsafe {
+            let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | (ES_MULTILINE | ES_WANTRETURN) as u32;
+            let e = CreateWindowExW(
+                WS_EX_TOPMOST, w("EDIT").as_ptr(), w("prueba").as_ptr(), style, 100, 100, 500, 300,
+                null_mut(), null_mut(), null_mut(), null_mut(),
+            );
+            SetWindowTextW(e, w("").as_ptr());
+            tx.send(e as isize).unwrap();
+            let mut m: MSG = std::mem::zeroed();
+            while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+    });
+    let window = rx.recv().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    for buttons in [0, 1, 0] {
+        s.send(Out::Pointer { x: 300, y: 250, buttons });
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let key = |down, sym| s.send(Out::Key { down, sym });
+    let text = "Hola Shiro, ñÑ áéíóúü ÁÉ ¿qué tal? ¡bien! @#€ (1+2)=3 \"C:\\x\" {a|b} fin";
+    for c in text.chars() {
+        // Como el gancho: Mayús pulsada y la letra ya formada.
+        let shift = c.is_uppercase();
+        if shift {
+            key(true, sym::SHIFT_L);
+        }
+        key(true, from_char(c));
+        key(false, from_char(c));
+        if shift {
+            key(false, sym::SHIFT_L);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    for k in [sym::RETURN, 'x' as u32, 'y' as u32, sym::BACKSPACE] {
+        key(true, k);
+        key(false, k);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let mut b = [0u16; 512];
+    // SAFETY: `b` admite los caracteres indicados.
+    let n = unsafe { SendMessageW(window as _, WM_GETTEXT, b.len(), b.as_mut_ptr() as isize) };
+    let got = String::from_utf16_lossy(&b[..n as usize]);
+    println!("escrito: {got:?}");
+    // SAFETY: ventana de este proceso.
+    unsafe { ShowWindow(window as _, SW_HIDE) };
+    assert_eq!(got, format!("{text}\r\nx"));
+}
+
 fn exercise(port: u16, tight: bool) {
     let s = Session::start(
         Config {
@@ -179,6 +240,8 @@ fn exercise(port: u16, tight: bool) {
         }
         println!("bloqueo de entrada: bien");
     }
+
+    typing(&s);
 
     // El sondeo de vida no debe confundir un escritorio quieto con un corte.
     std::thread::sleep(Duration::from_secs(20));

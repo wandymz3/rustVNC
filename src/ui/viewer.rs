@@ -413,7 +413,8 @@ impl Tab {
             ui.add_enabled_ui(self.panel_open || self.can_send_files(), |ui| {
                 if tool(ui, ico::FOLDER_OPEN, hint, self.panel_open).clicked() {
                     self.panel_open = !self.panel_open;
-                    self.panel_focus = self.panel_open;
+                    // Se sigue escribiendo en el remoto hasta pulsar en el panel.
+                    self.panel_focus = false;
                     self.files_for = None;
                 }
             });
