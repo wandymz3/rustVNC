@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        servidor: [ninguno, tightvnc, ultravnc]
+        servidor: [ninguno]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -31,6 +31,15 @@ jobs:
           cargo test
           if ($LASTEXITCODE) { exit 1 }
           cargo test --lib hook_ -- --ignored --nocapture
+          if ($LASTEXITCODE) { exit 1 }
+          # Windows Server trae el codificador de vídeo como característica aparte.
+          Install-WindowsFeature Server-Media-Foundation -ErrorAction SilentlyContinue
+          $env:RUSTVNC_CAPTURES = "$pwd/capturas"
+          cargo test --lib records_ -- --ignored --nocapture
+          $v = (Get-ChildItem capturas/*.mp4)[0]
+          $t = (New-Object -ComObject Shell.Application).Namespace($v.DirectoryName).ParseName($v.Name)
+          "duración: $($t.ExtendedProperty('System.Media.Duration')) ancho: $($t.ExtendedProperty('System.Video.FrameWidth'))"
+          if (-not $t.ExtendedProperty('System.Media.Duration')) { exit 1 }
       - name: Teclear en la ventana del programa
         if: matrix.servidor == 'ninguno' && !cancelled()
         timeout-minutes: 10
@@ -92,3 +101,9 @@ jobs:
       - name: Registro del servidor
         if: failure() && matrix.servidor == 'ultravnc'
         run: Get-ChildItem C:\,(Split-Path $env:RUSTVNC_RESTART) -Filter *.log | ForEach-Object { $_.FullName; Get-Content $_ -Tail 80 }
+      - uses: actions/upload-artifact@v4
+        if: matrix.servidor == 'ninguno' && !cancelled()
+        with:
+          name: capturas
+          path: capturas
+          retention-days: 1

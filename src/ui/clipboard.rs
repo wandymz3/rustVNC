@@ -89,6 +89,11 @@ impl Clipboard {
         self.stamp = self.stamp();
     }
 
+    pub fn set_image(&mut self, s: &crate::capture::Shot) -> bool {
+        let image = arboard::ImageData { width: s.w, height: s.h, bytes: (&s.rgba[..]).into() };
+        self.dev.as_mut().is_some_and(|d| d.set_image(image).is_ok())
+    }
+
     pub fn set_files(&mut self, f: Vec<PathBuf>) -> bool {
         let ok = self.dev.as_mut().is_some_and(|d| d.set().file_list(&f).is_ok());
         if ok {

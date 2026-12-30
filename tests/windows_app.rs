@@ -308,3 +308,83 @@ fn typing_in_the_window() {
     }
     assert!(failed.is_empty(), "sin teclado: {failed:?}");
 }
+
+/// Un GitHub de mentira: la consulta y el zip con el programa.
+fn releases(exe: &std::path::Path) -> u16 {
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    let o = zip::write::SimpleFileOptions::default();
+    z.start_file("rustvnc.exe", o).unwrap();
+    z.write_all(&std::fs::read(exe).unwrap()).unwrap();
+    let zip = z.finish().unwrap().into_inner();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let mut c = c.unwrap();
+            let mut b = [0; 2048];
+            let n = c.read(&mut b).unwrap_or(0);
+            let ask = String::from_utf8_lossy(&b[..n]).into_owned();
+            println!("  {}", ask.lines().next().unwrap_or_default());
+            let body = if ask.contains("/zip") {
+                zip.clone()
+            } else {
+                format!(
+                    r#"{{"tag_name":"v99.0","assets":[{{"name":"RustVNC-windows.99.0.zip","size":{},
+                    "browser_download_url":"http://127.0.0.1:{port}/zip"}}]}}"#,
+                    zip.len()
+                )
+                .into_bytes()
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = c.write_all(head.as_bytes()).and_then(|()| c.write_all(&body));
+        }
+    });
+    port
+}
+
+/// Pulsa «Actualizar» y comprueba que se sustituye y se vuelve a abrir. Trabaja
+/// con una copia del programa; las DLL que tenga al lado se copian también.
+#[test]
+#[ignore]
+fn updating_itself() {
+    let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let from = std::path::Path::new(env!("CARGO_BIN_EXE_rustvnc"));
+    let from = std::env::var_os("RUSTVNC_EXE").map_or(from.to_owned(), Into::into);
+    let dir = std::env::temp_dir().join(format!("rustvnc-actualizar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in std::fs::read_dir(from.parent().unwrap()).unwrap().flatten() {
+        if f.path().extension().is_some_and(|e| e == "dll") {
+            std::fs::copy(f.path(), dir.join(f.file_name())).unwrap();
+        }
+    }
+    let exe = dir.join("rustvnc.exe");
+    std::fs::copy(&from, &exe).unwrap();
+    let port = releases(&exe);
+    // SAFETY: las demás pruebas de este archivo esperan su turno.
+    unsafe {
+        std::env::set_var("RUSTVNC_EXE", &exe);
+        std::env::set_var("RUSTVNC_UPDATES", format!("http://127.0.0.1:{port}/latest"));
+    }
+    let mut app = open(&[]);
+    click(app.1, 336, 748);
+    let end = Instant::now() + Duration::from_secs(30);
+    while app.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "no se actualizó");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(15));
+    let w = find("RustVNC");
+    assert!(!w.is_null(), "no se volvió a abrir");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name()).collect();
+    println!("  {left:?}");
+    // SAFETY: ventana del programa recién abierto.
+    unsafe {
+        std::env::remove_var("RUSTVNC_EXE");
+        std::env::remove_var("RUSTVNC_UPDATES");
+        PostMessageW(w, WM_CLOSE, 0, 0);
+    }
+    assert!(!left.iter().any(|n| n == "rustvnc.anterior.exe"), "queda la versión anterior");
+}

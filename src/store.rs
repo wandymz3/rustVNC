@@ -69,6 +69,10 @@ pub struct Connection {
     pub clipboard: bool,
     /// Enviar también Win, Alt+Tab, etc. al equipo remoto.
     pub grab_keys: bool,
+    /// Vacío: sin grupo.
+    pub group: String,
+    /// Dirección física, para encenderlo por la red.
+    pub mac: Option<String>,
 }
 
 impl Default for Connection {
@@ -87,6 +91,8 @@ impl Default for Connection {
             split: None,
             clipboard: true,
             grab_keys: true,
+            group: String::new(),
+            mac: None,
         }
     }
 }
@@ -102,6 +108,11 @@ impl Connection {
         let host =
             if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
         if self.port == 5900 { host } else { format!("{host}:{}", self.port) }
+    }
+    /// Todas las palabras de `text` están en el nombre, la dirección o el grupo.
+    pub fn matches(&self, text: &str) -> bool {
+        let me = format!("{} {} {}", self.name, self.address(), self.group).to_lowercase();
+        text.to_lowercase().split_whitespace().all(|w| me.contains(w))
     }
     pub fn title(&self) -> String {
         if self.name.trim().is_empty() { self.address() } else { self.name.clone() }
@@ -172,6 +183,14 @@ impl Store {
             },
         };
         (Self { list, dir }, warn)
+    }
+
+    /// Grupos en uso, por orden alfabético.
+    pub fn groups(&self) -> Vec<String> {
+        let mut g: Vec<_> = self.list.iter().map(|c| c.group.clone()).filter(|g| !g.is_empty()).collect();
+        g.sort_by_key(|g| g.to_lowercase());
+        g.dedup();
+        g
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -279,6 +298,23 @@ mod tests {
         for bad in ["", ":5900", "a b", "pc:x", "pc:70000", "[::1"] {
             assert!(parse_address(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn search_and_groups() {
+        let c = |name: &str, group: &str| Connection {
+            name: name.into(),
+            host: "10.0.0.7".into(),
+            group: group.into(),
+            ..Default::default()
+        };
+        let one = c("Recepción", "Oficina");
+        for yes in ["", "  ", "recep", "RECEPCIÓN ofi", "0.0.7"] {
+            assert!(one.matches(yes), "{yes}");
+        }
+        assert!(!one.matches("recep casa"));
+        let list = vec![one, c("a", ""), c("b", "casa"), c("c", "Oficina")];
+        assert_eq!(Store { list, dir: PathBuf::new() }.groups(), ["casa", "Oficina"]);
     }
 
     #[test]

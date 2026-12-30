@@ -10,8 +10,9 @@ use crate::input::{KeyEvent, sym};
 use crate::input::fallback;
 use crate::session::{Config, Policy, Session};
 use crate::store::{Connection, Store, unprotect};
+use crate::update::{self, Release};
 use clipboard::Clipboard;
-use eframe::egui::{self, Color32, Vec2, ViewportCommand};
+use eframe::egui::{self, Color32, RichText, Vec2, ViewportCommand};
 use files::Ask;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -46,6 +47,26 @@ pub struct App {
     /// mientras el gancho no responda.
     by_events: bool,
     pending_keys: Vec<KeyEvent>,
+    /// Capturas guardadas en otro hilo, por id de conexión.
+    #[allow(clippy::type_complexity)]
+    saved: (Sender<(String, Result<PathBuf, String>)>, Receiver<(String, Result<PathBuf, String>)>),
+    news: News,
+    updates: (Sender<News>, Receiver<News>),
+}
+
+/// Versiones nuevas.
+#[derive(Default)]
+enum News {
+    #[default]
+    None,
+    /// Consultada a mano: se dice que no hay nada nuevo.
+    UpToDate,
+    Asking,
+    Available(Release),
+    Installing(Release),
+    /// Instalada: hay que abrir este programa y cerrar el actual.
+    Installed(PathBuf),
+    Failed(String),
 }
 
 impl App {
@@ -73,11 +94,91 @@ impl App {
             keyboard: Default::default(),
             by_events: cfg!(not(windows)),
             pending_keys: vec![],
+            saved: channel(),
+            news: News::None,
+            updates: channel(),
         };
+        update::clean();
+        app.look_for_updates(&cc.egui_ctx, false);
         if let Some((host, port)) = open {
             app.connect_to(&cc.egui_ctx, host, port);
         }
         app
+    }
+
+    /// `asked`: a petición; si no, solo se avisa cuando hay algo nuevo.
+    fn look_for_updates(&mut self, ctx: &egui::Context, asked: bool) {
+        if asked {
+            self.news = News::Asking;
+        }
+        self.in_background(ctx, move || match update::check() {
+            Ok(Some(r)) => News::Available(r),
+            Ok(None) if asked => News::UpToDate,
+            Err(e) if asked => News::Failed(e),
+            _ => News::None,
+        });
+    }
+
+    fn in_background(&self, ctx: &egui::Context, f: impl FnOnce() -> News + Send + 'static) {
+        let (tx, ctx) = (self.updates.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+            ctx.request_repaint();
+        });
+    }
+
+    /// Al pie de la pantalla de inicio.
+    fn version_bar(&mut self, ui: &mut egui::Ui) {
+        let mut next = None;
+        let link = |ui: &mut egui::Ui, t: &str| ui.link(RichText::new(t).size(12.5)).clicked();
+        let text = |t: String| RichText::new(t).size(12.5).color(MUTED);
+        ui.horizontal(|ui| {
+            ui.label(text(format!("RustVNC {}", env!("CARGO_PKG_VERSION"))));
+            match &self.news {
+                News::None | News::UpToDate => {
+                    if matches!(self.news, News::UpToDate) {
+                        ui.label(text("Es la última versión.".into()));
+                    }
+                    if link(ui, "Buscar versiones nuevas") {
+                        next = Some(true);
+                    }
+                }
+                News::Asking => drop(ui.label(text("Buscando versiones nuevas…".into()))),
+                News::Available(r) => {
+                    ui.label(RichText::new(format!("Ya está la versión {}", r.version)).color(ACCENT));
+                    let hint = "Se descarga, sustituye a esta y vuelve a abrirse. Cierra las sesiones abiertas.";
+                    if ui.add(primary("Actualizar")).on_hover_text(hint).clicked() {
+                        next = Some(false);
+                    }
+                    ui.hyperlink_to(RichText::new("Ver novedades").size(12.5), update::PAGE);
+                }
+                News::Installing(r) => {
+                    ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
+                    ui.label(text(format!("Descargando la versión {}…", r.version)));
+                }
+                News::Installed(_) => {}
+                News::Failed(e) => {
+                    ui.label(RichText::new(e).size(12.5).color(RED));
+                    if link(ui, "Reintentar") {
+                        next = Some(true);
+                    }
+                    ui.hyperlink_to(RichText::new("Descargar a mano").size(12.5), update::PAGE);
+                }
+            }
+        });
+        match next {
+            Some(true) => self.look_for_updates(ui.ctx(), true),
+            Some(false) => {
+                if let News::Available(r) = std::mem::take(&mut self.news) {
+                    self.news = News::Installing(r.clone());
+                    self.in_background(ui.ctx(), move || match update::install(&r) {
+                        Ok(p) => News::Installed(p),
+                        Err(e) => News::Failed(e),
+                    });
+                }
+            }
+            None => {}
+        }
     }
 
     fn connect_to(&mut self, ctx: &egui::Context, host: String, port: u16) {
@@ -358,13 +459,41 @@ impl eframe::App for App {
             });
         }
 
+        if let Ok(n) = self.updates.1.try_recv() {
+            self.news = n;
+        }
+        if let News::Installed(p) = &self.news {
+            match std::process::Command::new(p).spawn() {
+                Ok(_) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Err(e) => self.notice = Some(format!("Versión nueva instalada. Ábrela de nuevo: {e}")),
+            }
+            self.news = News::None;
+        }
+        while let Ok((id, r)) = self.saved.1.try_recv() {
+            let Some(t) = self.tabs.iter_mut().find(|t| t.conn.id == id) else { continue };
+            match r {
+                Ok(p) => t.toasts.info(format!("Captura copiada y guardada en {}", p.display())),
+                Err(e) => t.toasts.error(e),
+            }
+        }
+
         match self.current {
             None => {
+                egui::Panel::bottom("version")
+                    .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(28, 8)))
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.version_bar(ui));
                 if let Some(a) = self.home.show(ui, &mut self.store) {
                     match a {
                         home::Action::Connect(host, port) => self.connect_to(&ctx, host, port),
                         home::Action::Open(c, pw) => self.open(&ctx, *c, pw),
                         home::Action::Changed => self.save(),
+                        home::Action::Wake(c) => {
+                            self.open(&ctx, *c, None);
+                            if let Some(t) = self.current.and_then(|i| self.tabs.get_mut(i)) {
+                                t.wake();
+                            }
+                        }
                     }
                 }
             }
@@ -388,6 +517,15 @@ impl eframe::App for App {
                     } else {
                         t.error("No se pudo usar el portapapeles de este equipo");
                     }
+                }
+                if let Some(s) = r.shot {
+                    self.clipboard.set_image(&s);
+                    let t = &self.tabs[i].conn;
+                    let (tx, id, title, ctx) = (self.saved.0.clone(), t.id.clone(), t.title(), ctx.clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send((id, s.save(&title)));
+                        ctx.request_repaint();
+                    });
                 }
                 if let Some(a) = r.ask {
                     self.asked(i, a, frame);
@@ -461,6 +599,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         for t in &mut self.tabs {
             t.release_buttons();
+            t.stop_recording();
             t.save_thumbnail(&self.store);
         }
     }

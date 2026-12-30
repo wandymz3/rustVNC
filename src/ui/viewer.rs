@@ -3,14 +3,17 @@ use super::files::{Ask, Panel};
 use super::theme::*;
 use super::view::{Screens, Source, scale, step};
 use crate::active_folder::{self, Probe};
+use crate::capture::{CAN_RECORD, Recorder, Shot};
 use crate::files::Event;
 use crate::input::sym;
+use crate::lan;
 use crate::rfb::Rect as Area;
 use crate::rfb::conn::Out;
 use crate::session::{Session, State};
 use crate::store::{CAN_SAVE_PASSWORDS, Connection, Quality, Screen, Store, Zoom, protect};
 use eframe::egui::{self, Color32, ColorImage, Pos2, RichText, Sense, TextureOptions, Vec2};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 pub struct Tab {
@@ -55,6 +58,10 @@ pub struct Tab {
     /// cuándo se pidió.
     block: bool,
     block_for: Option<(Instant, Instant)>,
+    recorder: Option<Recorder>,
+    /// Dirección física que se está averiguando, para poder encenderlo.
+    mac: Option<Receiver<Option<[u8; 6]>>>,
+    mac_for: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -65,6 +72,7 @@ pub struct Response {
     pub ask: Option<Ask>,
     /// Archivos ya bajados que hay que poner en el portapapeles.
     pub copied: Vec<PathBuf>,
+    pub shot: Option<Shot>,
 }
 
 const UV: egui::Rect = egui::Rect { min: Pos2::new(0.0, 0.0), max: Pos2::new(1.0, 1.0) };
@@ -103,6 +111,9 @@ impl Tab {
             homeless: vec![],
             block: false,
             block_for: None,
+            recorder: None,
+            mac: None,
+            mac_for: None,
         }
     }
 
@@ -208,6 +219,16 @@ impl Tab {
             Screens::new(&self.session.framebuffer().lock().unwrap(), monitors, self.conn.split)
         };
         self.sync_connection(&screens);
+        if let Some(Ok(mac)) = self.mac.as_ref().map(|r| r.try_recv()) {
+            self.mac = None;
+            if mac.is_some() && self.conn.mac.is_none() {
+                self.conn.mac = mac.map(lan::show_mac);
+                out.changed = true;
+            }
+        }
+        if self.recorder.as_ref().is_some_and(|r| r.failed()) {
+            self.stop_recording();
+        }
         if !fullscreen {
             egui::Panel::top("herramientas")
                 .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(8, 5)))
@@ -243,6 +264,9 @@ impl Tab {
             self.floating_bar(ui.ctx(), area, &screens, &mut out);
         }
         self.overlay(ui.ctx(), area, &mut out);
+        if let Some(r) = &self.recorder {
+            r.follow(self.visible(&screens), self.pos);
+        }
         let st = self.session.files.status();
         self.popup_open |= super::files::conflict(ui.ctx(), &self.session.files, &st);
         if !self.panel_open {
@@ -262,6 +286,72 @@ impl Tab {
         out
     }
 
+    pub fn wake(&mut self) {
+        let Some(mac) = self.conn.mac.as_deref().and_then(lan::parse_mac) else { return };
+        match lan::wake(mac) {
+            Ok(()) => self.toasts.info("Orden de encendido enviada. Puede tardar un par de minutos en responder."),
+            Err(e) => self.toasts.error(e),
+        }
+        self.session.retry_now();
+    }
+
+    fn wake_button(&mut self, ui: &mut egui::Ui) {
+        let known = self.conn.mac.as_deref().and_then(lan::parse_mac).is_some();
+        let r = ui.add_enabled(known, egui::Button::new("Encender"));
+        let r = r.on_hover_text("Enviar la orden de encendido (Wake-on-LAN)").on_disabled_hover_text(
+            "Todavía no se conoce la dirección MAC de este equipo. Se guarda sola al conectar \
+             dentro de tu red, o puedes escribirla en «Editar».",
+        );
+        if r.clicked() {
+            self.wake();
+        }
+    }
+
+    /// Zona del escritorio que se está viendo.
+    fn visible(&self, screens: &Screens) -> Area {
+        let f = self.session.framebuffer().lock().unwrap();
+        screens.area(self.conn.screen, f.w, f.h)
+    }
+
+    pub fn stop_recording(&mut self) {
+        match self.recorder.take().map(Recorder::stop) {
+            Some(Ok(p)) => self.toasts.info(format!("Vídeo guardado en {}", p.display())),
+            Some(Err(e)) => self.toasts.error(e),
+            None => {}
+        }
+    }
+
+    fn capture_buttons(&mut self, ui: &mut egui::Ui, screens: &Screens, out: &mut Response) {
+        ui.add_enabled_ui(self.tex.is_some(), |ui| {
+            let hint = "Capturar la pantalla: se copia y se guarda en Imágenes\\RustVNC";
+            if tool(ui, ico::CAMERA, hint, false).clicked() {
+                let area = self.visible(screens);
+                out.shot = Shot::take(&self.session.framebuffer().lock().unwrap(), area);
+            }
+            if !CAN_RECORD {
+                return;
+            }
+            let on = self.recorder.is_some();
+            let hint = if on { "Terminar la grabación" } else { "Grabar la sesión en Vídeos\\RustVNC, sin sonido" };
+            if tool(ui, ico::RECORD, hint, on).clicked() {
+                if on {
+                    self.stop_recording();
+                } else {
+                    let area = self.visible(screens);
+                    match Recorder::start(self.session.screen(), area, &self.conn.title()) {
+                        Ok(r) => self.recorder = Some(r),
+                        Err(e) => self.toasts.error(e),
+                    }
+                }
+            }
+        });
+        if let Some(r) = &self.recorder {
+            let s = r.seconds();
+            ui.label(RichText::new(format!("{}:{:02}", s / 60, s % 60)).color(RED));
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
     /// Lo que hay que repetir cada vez que se vuelve a conectar.
     fn sync_connection(&mut self, screens: &Screens) {
         let State::Connected { since } = self.session.state() else { return };
@@ -270,6 +360,14 @@ impl Tab {
             && matches!(self.conn.screen, Screen::One(_))
         {
             self.request_monitor(screens);
+        }
+        if self.conn.mac.is_none() && self.mac_for != Some(since) {
+            self.mac_for = Some(since);
+            if let Some(ip) = self.session.peer() {
+                let (tx, rx) = channel();
+                std::thread::spawn(move || tx.send(lan::mac_of(ip)));
+                self.mac = Some(rx);
+            }
         }
         if self.block && self.block_for.is_none_or(|b| b.0 != since) && self.session.caps().can_block_input() {
             self.set_block(true);
@@ -455,6 +553,7 @@ impl Tab {
             });
             let gear = tool(ui, ico::GEAR, "Opciones de esta conexión", false);
             self.popup_open |= menu(&gear, true, |ui| self.options(ui, out));
+            self.capture_buttons(ui, screens, out);
 
             let fs = |ui: &mut egui::Ui, out: &mut Response| {
                 let (i, t) = if fullscreen {
@@ -956,6 +1055,7 @@ impl Tab {
                     if ui.add(primary("Reintentar ahora")).clicked() {
                         self.session.retry_now();
                     }
+                    self.wake_button(ui);
                     self.cancel(ui, out);
                 });
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -1000,6 +1100,7 @@ impl Tab {
                     if ui.add(primary("Conectar de nuevo")).clicked() {
                         self.session.retry_now();
                     }
+                    self.wake_button(ui);
                     self.cancel(ui, out);
                 });
             }

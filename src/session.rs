@@ -5,7 +5,7 @@ use crate::rfb::framebuffer::Framebuffer;
 use crate::files::Files;
 use crate::rfb::VncError;
 use crate::rfb::ext::{Caps, FileMsg};
-use std::net::{Shutdown, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -67,7 +67,7 @@ enum Ctl {
 }
 
 pub(crate) struct Shared {
-    fb: Mutex<Framebuffer>,
+    fb: Arc<Mutex<Framebuffer>>,
     state: Mutex<State>,
     name: Mutex<String>,
     clip: Mutex<Option<String>>,
@@ -147,6 +147,20 @@ impl Events for Conn<'_> {
     }
 }
 
+/// Acceso a la imagen desde otros hilos, sin alargar la vida de la sesión.
+#[derive(Clone)]
+pub struct Screen(Arc<Mutex<Framebuffer>>);
+
+impl Screen {
+    #[cfg(all(windows, test))]
+    pub fn fixed(fb: Framebuffer) -> Self {
+        Self(Arc::new(Mutex::new(fb)))
+    }
+    pub fn with<T>(&self, f: impl FnOnce(&mut Framebuffer) -> T) -> T {
+        f(&mut self.0.lock().unwrap())
+    }
+}
+
 pub struct Session {
     sh: Arc<Shared>,
     pub files: Files,
@@ -157,7 +171,7 @@ impl Session {
     pub fn start(c: Config, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (file_tx, file_rx) = sync_channel(64);
         let sh = Arc::new(Shared {
-            fb: Mutex::default(),
+            fb: Arc::default(),
             state: Mutex::new(State::Connecting { attempt: 1, last_error: None }),
             name: Mutex::default(),
             clip: Mutex::default(),
@@ -197,6 +211,13 @@ impl Session {
     }
     pub fn framebuffer(&self) -> &Mutex<Framebuffer> {
         &self.sh.fb
+    }
+    pub fn screen(&self) -> Screen {
+        Screen(self.sh.fb.clone())
+    }
+    /// Dirección a la que está conectada.
+    pub fn peer(&self) -> Option<IpAddr> {
+        self.sh.sock.lock().unwrap().as_ref()?.peer_addr().ok().map(|a| a.ip())
     }
     pub fn take_clipboard(&self) -> Option<String> {
         self.sh.clip.lock().unwrap().take()
