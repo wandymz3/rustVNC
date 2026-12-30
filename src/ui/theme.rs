@@ -51,6 +51,11 @@ pub mod ico {
     pub const DONE: &str = "\u{e184}";
     pub const CROP: &str = "\u{e1d4}";
     pub const DRIVE: &str = "\u{e2a0}";
+    pub const SEARCH: &str = "\u{e30c}";
+    pub const CAMERA: &str = "\u{e10e}";
+    pub const RECORD: &str = "\u{e3ee}";
+    pub const OPEN: &str = "\u{e136}";
+    pub const CLOSED: &str = "\u{e13a}";
     pub const POWER: &str = "\u{e3da}";
 }
 

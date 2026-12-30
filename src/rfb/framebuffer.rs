@@ -22,6 +22,8 @@ pub struct Framebuffer {
     pub data: Vec<u8>,
     /// Cambia cada vez que cambia el tamaño.
     pub generation: u64,
+    /// Cambia cada vez que cambia algún píxel.
+    pub changes: u64,
     dirty: Vec<Rect>,
     /// Monitores remotos, si el servidor los describe.
     pub screens: Vec<Rect>,
@@ -102,6 +104,7 @@ impl Framebuffer {
         if r.w == 0 || r.h == 0 {
             return;
         }
+        self.changes += 1;
         if self.dirty.len() >= MAX_DIRTY {
             let all = self.dirty.drain(..).fold(r, union);
             self.dirty.push(all);

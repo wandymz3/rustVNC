@@ -1,6 +1,6 @@
 [package]
 name = "rustvnc"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 description = "Visor VNC para Windows con reconexión automática"
 
@@ -15,8 +15,9 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11"] }
 egui = "0.38"
-# Sin `arboard`, copiar y pegar en los campos de texto no sale del programa.
-egui-winit = { version = "0.38", default-features = false, features = ["arboard"] }
+# Sin `arboard`, copiar y pegar en los campos de texto no sale del programa;
+# sin `links`, los enlaces no se abren.
+egui-winit = { version = "0.38", default-features = false, features = ["arboard", "links"] }
 flate2 = "1"
 zune-jpeg = "0.5"
 des = "0.9"
@@ -28,15 +29,18 @@ arboard = { version = "3", default-features = false }
 unicode-normalization = "0.1"
 png = "0.18"
 directories = "6"
+if-addrs = "0.16.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.18.0", default-features = false }
+windows = { version = "0.101.0", default-features = false, features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "std"] }
 windows-sys = { version = "0.61", features = [
-  "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_LibraryLoader",
-  "Win32_System_Threading", "Win32_UI_Input",
+  "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinInet", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_SystemInformation",
+  "Win32_System_Com", "Win32_System_Com_Urlmon", "Win32_System_Threading", "Win32_UI_Input",
   "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
 
