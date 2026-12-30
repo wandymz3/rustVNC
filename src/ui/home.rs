@@ -48,6 +48,7 @@ impl Home {
                     .align(egui::Align2::LEFT_CENTER)
                     .margin(egui::Margin::symmetric(14, 8));
                 let r = ui.add(field);
+                text_menu(&r, false);
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if r.changed() {
                     self.error = None;
@@ -188,11 +189,12 @@ impl Home {
                 let w = 270.0;
                 ui.label("Dirección");
                 let hint = "192.168.1.50 o equipo:5901";
-                ui.add(egui::TextEdit::singleline(&mut e.address).hint_text(hint).desired_width(w));
+                let address = egui::TextEdit::singleline(&mut e.address);
+                text_menu(&ui.add(address.hint_text(hint).desired_width(w)), false);
                 ui.end_row();
                 ui.label("Nombre");
                 let name = egui::TextEdit::singleline(&mut e.conn.name);
-                ui.add(name.hint_text("Opcional").desired_width(w));
+                text_menu(&ui.add(name.hint_text("Opcional").desired_width(w)), false);
                 ui.end_row();
                 ui.label("Contraseña");
                 let hint = match (CAN_SAVE_PASSWORDS, e.conn.password.is_some()) {
@@ -201,7 +203,7 @@ impl Home {
                     _ => "Solo para esta vez",
                 };
                 let pw = egui::TextEdit::singleline(&mut e.password);
-                ui.add(pw.password(true).hint_text(hint).desired_width(w));
+                text_menu(&ui.add(pw.password(true).hint_text(hint).desired_width(w)), true);
                 ui.end_row();
                 ui.label("Calidad");
                 egui::ComboBox::from_id_salt("calidad").selected_text(e.conn.quality.label()).show_ui(

@@ -973,6 +973,7 @@ impl Tab {
                         .desired_width(f32::INFINITY)
                         .margin(egui::Margin::symmetric(10, 7)),
                 );
+                text_menu(&r, true);
                 if std::mem::take(&mut self.focus_password) {
                     r.request_focus();
                 }

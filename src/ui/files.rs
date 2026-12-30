@@ -454,6 +454,7 @@ fn name_field(ui: &mut egui::Ui, name: &mut String, focus: &mut bool, ok: &str, 
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(10, 7)),
     );
+    text_menu(&r, false);
     if std::mem::take(focus) {
         r.request_focus();
     }

@@ -43,6 +43,7 @@ pub mod ico {
     pub const REFRESH: &str = "\u{e036}";
     pub const TRASH: &str = "\u{e4a6}";
     pub const RENAME: &str = "\u{e3b4}";
+    pub const CUT: &str = "\u{eae0}";
     pub const COPY: &str = "\u{e1ca}";
     pub const PASTE: &str = "\u{e196}";
     pub const NEW_FOLDER: &str = "\u{e258}";
@@ -175,6 +176,26 @@ pub fn menu(r: &egui::Response, keep_open: bool, add: impl FnOnce(&mut egui::Ui)
             add(ui);
         })
         .is_some()
+}
+
+/// Menú del botón derecho de un campo de texto. `secret`: no deja copiarlo.
+pub fn text_menu(r: &egui::Response, secret: bool) {
+    use egui::ViewportCommand::{RequestCopy, RequestCut, RequestPaste};
+    r.context_menu(|ui| {
+        ui.set_width(150.0);
+        let mut option = |i, text, command| {
+            if item(ui, i, text).clicked() {
+                r.request_focus();
+                ui.ctx().send_viewport_cmd(command);
+                ui.close();
+            }
+        };
+        option(ico::PASTE, "Pegar", RequestPaste);
+        if !secret {
+            option(ico::COPY, "Copiar", RequestCopy);
+            option(ico::CUT, "Cortar", RequestCut);
+        }
+    });
 }
 
 /// Entrada de menú con icono, a todo el ancho.

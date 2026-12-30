@@ -15,7 +15,7 @@ pub struct Keyboard {
 /// `grab`: también se queda Alt+Tab y similares.
 pub fn missed_by_hook(events: &[Event], grab: bool) -> bool {
     events.iter().any(|e| match e {
-        Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_) => true,
+        Event::Text(_) | Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => true,
         Event::Key { key, pressed: true, modifiers: m, .. } => {
             let local = (m.alt && matches!(key, Key::Tab | Key::Escape | Key::Space))
                 || (m.ctrl && *key == Key::Escape);
@@ -42,8 +42,8 @@ impl Keyboard {
                         out.push(KeyEvent::Key { down: false, sym: s });
                     }
                 }
-                Event::Copy | Event::Cut | Event::Paste(_) => {
-                    self.pasted |= matches!(e, Event::Paste(_));
+                Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => {
+                    self.pasted |= matches!(e, Event::Paste(_) | Event::PasteImage(_));
                     let s = match e {
                         Event::Copy => 'c',
                         Event::Cut => 'x',
