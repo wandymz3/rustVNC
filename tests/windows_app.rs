@@ -6,7 +6,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -21,6 +21,7 @@ struct Server {
     keys: Mutex<Vec<(bool, u32)>>,
     /// Manda la pantalla entera sin parar, para tener ocupada la ventana.
     busy: AtomicBool,
+    clients: AtomicUsize,
 }
 
 fn serve(mut c: TcpStream, s: &Server) -> std::io::Result<()> {
@@ -104,6 +105,10 @@ fn press(vk: u16) {
 }
 
 fn click(w: HWND, x: i32, y: i32) {
+    click_with(w, x, y, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+}
+
+fn click_with(w: HWND, x: i32, y: i32, buttons: [MOUSE_EVENT_FLAGS; 2]) {
     let mut r = RECT {
         left: 0,
         top: 0,
@@ -115,7 +120,7 @@ fn click(w: HWND, x: i32, y: i32) {
         GetWindowRect(w, &mut r);
         SetCursorPos(r.left + x, r.top + y);
     }
-    for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+    for flags in buttons {
         std::thread::sleep(Duration::from_millis(100));
         let mi = MOUSEINPUT {
             dx: 0,
@@ -152,9 +157,7 @@ fn find(title: &str) -> HWND {
     unsafe { FindWindowW(std::ptr::null(), t.as_ptr()) }
 }
 
-#[test]
-#[ignore]
-fn typing_in_the_window() {
+fn mock() -> (Arc<Server>, u16) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let s = Arc::new(Server::default());
@@ -162,12 +165,28 @@ fn typing_in_the_window() {
     std::thread::spawn(move || {
         for c in l.incoming() {
             let s = s2.clone();
+            s.clients.fetch_add(1, Relaxed);
             std::thread::spawn(move || println!("  conexión: {:?}", serve(c.unwrap(), &s)));
         }
     });
+    (s, port)
+}
+
+/// El programa abierto; se cierra al soltarlo.
+struct App(std::process::Child, HWND);
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn open(args: &[String]) -> App {
     let exe = std::env::var("RUSTVNC_EXE").unwrap_or(env!("CARGO_BIN_EXE_rustvnc").into());
-    let mut app = std::process::Command::new(&exe)
-        .arg(format!("127.0.0.1:{port}"))
+    let app = std::process::Command::new(&exe)
+        .args(args)
+        .env("RUSTVNC_DATA", std::env::temp_dir().join("rustvnc-ventana"))
         .spawn()
         .unwrap();
 
@@ -188,8 +207,51 @@ fn typing_in_the_window() {
             w = find("RustVNC");
         }
     }
+    let app = App(app, w);
     assert!(!w.is_null(), "no aparece la ventana");
     std::thread::sleep(Duration::from_secs(5));
+    front(w);
+    app
+}
+
+/// Las pruebas comparten teclado y ratón: de una en una.
+static DESKTOP: Mutex<()> = Mutex::new(());
+
+#[test]
+#[ignore]
+fn pasting_an_address() {
+    let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let (s, port) = mock();
+    let mut clip = arboard::Clipboard::new().unwrap();
+    clip.set_text(format!(" 127.0.0.1:{port}\r\n")).unwrap();
+    for by_mouse in [false, true] {
+        let App(_, w) = &open(&[]);
+        let before = s.clients.load(Relaxed);
+        // El campo de la dirección; luego «Pegar» en su menú.
+        click(*w, 200, 165);
+        if by_mouse {
+            click_with(*w, 200, 165, [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+            std::thread::sleep(Duration::from_millis(500));
+            click(*w, 260, 189);
+        } else {
+            key(VK_CONTROL, 0);
+            press(b'V' as u16);
+            key(VK_CONTROL, KEYEVENTF_KEYUP);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        press(VK_RETURN);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(s.clients.load(Relaxed) > before, "no se pegó (con el ratón: {by_mouse})");
+    }
+}
+
+#[test]
+#[ignore]
+fn typing_in_the_window() {
+    let _turn = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let (s, port) = mock();
+    let app = open(&[format!("127.0.0.1:{port}")]);
+    let w = app.1;
 
     let mut failed = vec![];
     let mut check = |name: &str| {
@@ -205,7 +267,6 @@ fn typing_in_the_window() {
             failed.push(name.to_string());
         }
     };
-    front(w);
     check("nada más abrir");
     click(w, 550, 450);
     check("tras un clic en la pantalla");
@@ -245,7 +306,5 @@ fn typing_in_the_window() {
             "combinaciones del sistema (sigue delante: {stays})"
         ));
     }
-    let _ = app.kill();
-    let _ = app.wait();
     assert!(failed.is_empty(), "sin teclado: {failed:?}");
 }

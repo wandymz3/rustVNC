@@ -1,6 +1,6 @@
 [package]
 name = "rustvnc"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Visor VNC para Windows con reconexión automática"
 
@@ -15,6 +15,8 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11"] }
 egui = "0.38"
+# Sin `arboard`, copiar y pegar en los campos de texto no sale del programa.
+egui-winit = { version = "0.38", default-features = false, features = ["arboard"] }
 flate2 = "1"
 zune-jpeg = "0.5"
 des = "0.9"
@@ -35,7 +37,7 @@ rfd = { version = "0.18.0", default-features = false }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_LibraryLoader",
   "Win32_System_Threading", "Win32_UI_Input",
-    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
 
 
