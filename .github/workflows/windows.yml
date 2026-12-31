@@ -15,7 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        servidor: [ninguno, tightvnc, ultravnc]
+        servidor: [tightvnc]
+        version: ['2.8.91/tightvnc-2.8.91-gpl-setup-64bit', '4.1.0/tightvnc-4.1.0-x64']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -58,7 +59,10 @@ jobs:
       - name: Instalar TightVNC
         if: matrix.servidor == 'tightvnc'
         run: |
-          choco install tightvnc -y --no-progress --install-arguments='ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=0 SERVER_ADD_FIREWALL_EXCEPTION=0'
+          Invoke-WebRequest "https://www.tightvnc.com/download/${{ matrix.version }}.msi" -OutFile t.msi
+          Get-AuthenticodeSignature t.msi | Format-List Status, SignerCertificate
+          Start-Process msiexec -Wait -ArgumentList '/i t.msi /quiet /norestart /l*v msi.log ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=0 SERVER_ADD_FIREWALL_EXCEPTION=0'
+          Get-ChildItem 'C:\Program Files\TightVNC*' -Recurse -Filter *.exe | ForEach-Object { "$($_.FullName) $($_.VersionInfo.FileVersion)" }
           foreach ($r in 'HKCU:\Software\TightVNC\Server', 'HKLM:\Software\TightVNC\Server') {
             New-Item -Force $r | Out-Null
             New-ItemProperty -Force $r AllowLoopback -PropertyType DWord -Value 1 | Out-Null
