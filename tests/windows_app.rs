@@ -369,7 +369,11 @@ fn updating_itself() {
         std::env::set_var("RUSTVNC_UPDATES", format!("http://127.0.0.1:{port}/latest"));
     }
     let mut app = open(&[]);
-    click(app.1, 336, 748);
+    // El botón está abajo: que quepa en la pantalla pequeña de las pruebas.
+    // SAFETY: ventana existente.
+    unsafe { SetWindowPos(app.1, null_mut(), 0, 0, 900, 640, SWP_NOZORDER) };
+    std::thread::sleep(Duration::from_secs(1));
+    click(app.1, 336, 640 - 31);
     let end = Instant::now() + Duration::from_secs(30);
     while app.0.try_wait().unwrap().is_none() {
         assert!(Instant::now() < end, "no se actualizó");
