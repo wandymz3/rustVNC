@@ -37,6 +37,7 @@ jobs:
           $env:RUSTVNC_CAPTURES = "$pwd/capturas"
           cargo test --lib records_ -- --ignored --nocapture
           $v = (Get-ChildItem capturas/*.mp4)[0]
+          "B64:" + [Convert]::ToBase64String([IO.File]::ReadAllBytes($v.FullName))
           $t = (New-Object -ComObject Shell.Application).Namespace($v.DirectoryName).ParseName($v.Name)
           "duración: $($t.ExtendedProperty('System.Media.Duration')) ancho: $($t.ExtendedProperty('System.Video.FrameWidth'))"
           if (-not $t.ExtendedProperty('System.Media.Duration')) { exit 1 }
