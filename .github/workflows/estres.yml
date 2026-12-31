@@ -1,0 +1,47 @@
+name: Estres
+on:
+  push:
+    branches: [prueba-r6025]
+permissions:
+  contents: read
+jobs:
+  estres:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        modo: [programa, servicio]
+    env:
+      MODO: ${{ matrix.modo }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: estres-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --test windows_estres --no-run
+      - name: Instalar TightVNC
+        run: |
+          $svc = if ($env:MODO -eq 'servicio') { 1 } else { 0 }
+          choco install tightvnc -y --no-progress --install-arguments="ADDLOCAL=Server SERVER_REGISTER_AS_SERVICE=$svc SERVER_ADD_FIREWALL_EXCEPTION=0"
+          Stop-Service tvnserver -ErrorAction SilentlyContinue
+          foreach ($r in 'HKCU:\Software\TightVNC\Server', 'HKLM:\Software\TightVNC\Server') {
+            New-Item -Force $r | Out-Null
+            foreach ($n in 'AllowLoopback','UseVncAuthentication','EnableFileTransfers','AcceptRfbConnections') { New-ItemProperty -Force $r $n -PropertyType DWord -Value 1 | Out-Null }
+            New-ItemProperty -Force $r RfbPort -PropertyType DWord -Value 5900 | Out-Null
+            $clave = [byte[]] -split ('c5e69d805b0da097' -replace '..', '0x$& ')
+            New-ItemProperty -Force $r Password -PropertyType Binary -Value $clave | Out-Null
+          }
+          (Get-Item 'C:\Program Files\TightVNC\tvnserver.exe').VersionInfo.FileVersion
+          Set-Content volcado.ps1 'Get-CimInstance Win32_Process -Filter "Name=''tvnserver.exe''" | Select-Object ProcessId, SessionId, CommandLine | Format-List | Out-File -Append procesos.txt'
+      - run: cargo test --test windows_estres -- --ignored --nocapture
+      - name: Errores anotados por Windows
+        if: always()
+        run: |
+          Get-Content procesos.txt -ErrorAction SilentlyContinue
+          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error','Application Popup'} -ErrorAction SilentlyContinue | Where-Object Message -match 'tvnserver' | Select-Object -First 10 | Format-List TimeCreated, Message
+          Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Application Popup'} -ErrorAction SilentlyContinue | Select-Object -First 10 | Format-List TimeCreated, Message
+          exit 0
